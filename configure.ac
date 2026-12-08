@@ -4,7 +4,7 @@ dnl 只产出一个共享库 libntsync_android.so，不提供静态库变体：�
 dnl ntdll 运行时 dlopen 加载，静态链接进 ntdll 反而会让符号表和版本脚本
 dnl 失去意义。
 AC_PREREQ([2.69])
-AC_INIT([ntsync-android-bionic], [0.2.0], [waimxj449@foxmail.com])
+AC_INIT([ntsync-android-bionic], [0.1], [waimxj449@foxmail.com])
 AC_CONFIG_SRCDIR([src/api.c])
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_AUX_DIR([build-aux])
