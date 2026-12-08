@@ -46,12 +46,18 @@ include_HEADERS = include/ntsync_user.h
 ## 可选目标存在，用 make tests 显式构建后自己推到设备上跑。
 EXTRA_PROGRAMS = test_ntsync test_stress
 
-test_ntsync_SOURCES = tests/test_ntsync.c
-test_ntsync_LDADD = libntsync_android.la $(PTHREAD_LIBS) $(DL_LIBS)
+## 测试程序直接编库源码，不链接 libntsync_android.so：
+## 链接共享库的话产物会带一条 RUNPATH 指向构建机的 --prefix/lib，推到设备上
+## 必然找不到 .so；靠 LD_LIBRARY_PATH 兜的话，两个文件少一个就跑不起来。
+## 直接编源码之后测试程序是自足的，push 一个文件就能跑，也不受部署位置影响。
+_test_srcs = $(libntsync_android_la_SOURCES)
+
+test_ntsync_SOURCES = tests/test_ntsync.c $(_test_srcs)
+test_ntsync_LDADD = $(PTHREAD_LIBS) $(DL_LIBS) $(RT_LIBS)
 test_ntsync_CPPFLAGS = $(AM_CPPFLAGS)
 
-test_stress_SOURCES = tests/test_stress.c
-test_stress_LDADD = libntsync_android.la $(PTHREAD_LIBS) $(DL_LIBS)
+test_stress_SOURCES = tests/test_stress.c $(_test_srcs)
+test_stress_LDADD = $(PTHREAD_LIBS) $(DL_LIBS) $(RT_LIBS)
 test_stress_CPPFLAGS = $(AM_CPPFLAGS)
 
 tests: $(EXTRA_PROGRAMS)

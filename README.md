@@ -246,16 +246,37 @@ inode，不受影响）。
 
 ## 测试
 
+### autotools 构建
+
+```sh
+./autogen.sh                     # 或让构建系统自己跑 autoreconf -fi
+./configure --host=aarch64-linux-android --enable-shared --disable-static
+make                             # 只编库
+make tests                       # 编测试程序
+```
+
+`make` 默认不编测试程序：它们不是库的一部分，也不该进安装树。
+
+### 测试程序
+
 两个测试程序都是给设备编的：要验证的正是 bionic，编成宿主程序验证的是另一个
 libc，没有意义。
 
+它们直接编库源码、不链接 `libntsync_android.so`，所以产物是自足的——没有
+RUNPATH、没有对库的依赖，push 一个文件就能跑，不受部署位置影响。
+
 ```sh
+# 方式一：autotools
+make tests
+
+# 方式二：独立脚本（不需要 autotools）
 ./build-android.sh --cc <编译器> --test
 
 # 推到设备上跑（Termux 或 bionic rootfs 里都行）
-adb push build/aarch64-linux-android/test_ntsync /data/local/tmp/
+adb push test_ntsync /data/local/tmp/
 adb shell /data/local/tmp/test_ntsync /data/local/tmp/ntsync-test.shm
 
+adb push test_stress /data/local/tmp/
 adb shell /data/local/tmp/test_stress /data/local/tmp/ntsync-stress.shm all
 ```
 
