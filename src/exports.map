@@ -1,0 +1,34 @@
+/*
+ * Exported symbol list for libntsync_android.so.
+ *
+ * Only the C ABI in ntsync_user.h is visible. Everything else (the region
+ * and lock internals, the wake machinery, the sweep) stays local, so a Wine
+ * build that happens to link another version of this library cannot bind
+ * against an internal symbol by accident, and the dynamic symbol table stays
+ * small enough to read.
+ */
+{
+  global:
+    ntsync_init;
+    ntsync_sweep_dead;
+    ntsync_create_sem;
+    ntsync_create_mutex;
+    ntsync_create_event;
+    ntsync_close;
+    ntsync_retain;
+    ntsync_release;
+    ntsync_sem_release;
+    ntsync_sem_read;
+    ntsync_mutex_unlock;
+    ntsync_mutex_kill;
+    ntsync_mutex_read;
+    ntsync_event_set;
+    ntsync_event_reset;
+    ntsync_event_pulse;
+    ntsync_event_read;
+    ntsync_wait_any;
+    ntsync_wait_all;
+    ntsync_debug_stats;
+  local:
+    *;
+};

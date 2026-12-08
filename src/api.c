@@ -1,0 +1,630 @@
+/*
+ * ntsync-android-bionic - object operations and the exported C ABI.
+ *
+ * Copyright (C) 2026 Waim908 <waimxj449@foxmail.com>
+ *
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Every function returns 0 or a negative errno, exactly like the kernel
+ * ioctls, so the caller in Wine's dlls/ntdll/unix/sync.c can drop the ioctl
+ * wrapper and call these directly.
+ *
+ * Signal operations (sem_release, event_set/reset, mutex_unlock/kill) are
+ * lock-free CAS loops: they change one packed u64 and then walk the waiter
+ * list only if it is non-empty. That is what makes the common Wine pattern -
+ * signal an object nobody is waiting on - cost one atomic read.
+ */
+#include <string.h>
+#include <unistd.h>
+
+#include "ntsync_internal.h"
+
+/* ------------------------------------------------------------------ */
+/* Region initialization                                               */
+/* ------------------------------------------------------------------ */
+
+int32_t ntsync_init(const char *path)
+{
+    int err = ntsync_region_init_explicit(path);
+    return err == 0 ? 0 : -err;
+}
+
+/* ------------------------------------------------------------------ */
+/* Object creation                                                     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Allocate a slot, sweeping dead processes' objects first if the table is
+ * full. Caller holds the region lock.
+ */
+static uint32_t alloc_slot_or_sweep(ntsync_region *r)
+{
+    uint32_t handle = ntsync_alloc_slot(r);
+    if (handle != NIL) {
+        return handle;
+    }
+    if (ntsync_sweep_dead_locked(r) > 0) {
+        return ntsync_alloc_slot(r);
+    }
+    return NIL;
+}
+
+int32_t ntsync_create_sem(uint32_t *out_handle, const struct ntsync_sem_args *args)
+{
+    if (out_handle == NULL || args == NULL) {
+        return -EFAULT;
+    }
+    if (args->count > args->max) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+    uint32_t handle = alloc_slot_or_sweep(r);
+    if (handle == NIL) {
+        ntsync_lock_release(r);
+        return -ENOMEM;
+    }
+    ntsync_slot_publish(r, handle, TYPE_SEM, ntsync_pack_sem(args->count, args->max));
+    ntsync_lock_release(r);
+    *out_handle = handle;
+    return 0;
+}
+
+int32_t ntsync_create_mutex(uint32_t *out_handle, const struct ntsync_mutex_args *args)
+{
+    if (out_handle == NULL || args == NULL) {
+        return -EFAULT;
+    }
+    /* An owned mutex must have a recursion count, and a free one must not. */
+    if ((args->owner == 0) != (args->count == 0) || args->count > 0x7FFFFFFF) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+    uint32_t handle = alloc_slot_or_sweep(r);
+    if (handle == NIL) {
+        ntsync_lock_release(r);
+        return -ENOMEM;
+    }
+    ntsync_slot_publish(r, handle, TYPE_MUTEX,
+                        ntsync_pack_mutex(args->owner, args->count, false));
+    ntsync_lock_release(r);
+    *out_handle = handle;
+    return 0;
+}
+
+int32_t ntsync_create_event(uint32_t *out_handle, const struct ntsync_event_args *args)
+{
+    if (out_handle == NULL || args == NULL) {
+        return -EFAULT;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+    uint32_t handle = alloc_slot_or_sweep(r);
+    if (handle == NIL) {
+        ntsync_lock_release(r);
+        return -ENOMEM;
+    }
+    ntsync_slot_publish(r, handle, TYPE_EVENT,
+                        ntsync_pack_event(args->signaled != 0, args->manual != 0));
+    ntsync_lock_release(r);
+    *out_handle = handle;
+    return 0;
+}
+
+int32_t ntsync_close(uint32_t handle)
+{
+    if ((handle & INDEX_MASK) == 0) {
+        return -EINVAL; /* slot 0 is reserved (TYPE_RESERVED) */
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL) {
+        ntsync_lock_release(r);
+        return -EINVAL;
+    }
+    uint32_t h_idx = slot->holders_idx;
+    slot->holders_idx = NIL;
+    /* Free first (release store, pairs with slot_publish), then wake
+     * waiters so they re-validate and fail with -EINVAL. The kernel keeps
+     * an object alive through its fds, so it has no equivalent: a closed
+     * object here is gone for everyone. */
+    st32(&slot->state, SLOT_FREE);
+    slot->generation = slot->generation + 1;
+    if (h_idx != NIL) {
+        ntsync_holder_free(r, h_idx);
+    }
+    ntsync_wake_object(r, handle & INDEX_MASK);
+    ntsync_lock_release(r);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Holder bookkeeping                                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Record that the calling process holds `handle`.
+ *
+ * A handle can outlive the process that created it: wineserver relays
+ * objects to other processes, and userspace has no fd-close hook, so without
+ * this the sweep reaps a relayed object as soon as its creator exits. Call it
+ * when a handle arrives from elsewhere; close removes the entry again.
+ * Idempotent per process. Caller holds the region lock.
+ */
+static void holder_add_locked(ntsync_region *r, ntsync_slot *slot, uint32_t pid)
+{
+    if (slot->holders_idx == NIL) {
+        uint32_t idx = ntsync_holder_alloc(r);
+        if (idx == NIL) {
+            /* No holder entry available. Leave holders_idx as NIL: the
+             * object then depends on its creator alone, which is the same
+             * behavior as before retain existed. */
+            return;
+        }
+        slot->holders_idx = idx;
+    }
+
+    ntsync_holders *hs = ntsync_holders_at(r, slot->holders_idx);
+    uint32_t len = hs->len & ~HOLDER_OVERFLOW;
+
+    for (uint32_t i = 0; i < len && i < MAX_HOLDERS; i++) {
+        if (hs->pid[i] == pid) {
+            return; /* already recorded */
+        }
+    }
+    if (len >= MAX_HOLDERS) {
+        /* Out of room: keep the object alive forever rather than risk
+         * freeing it while an untracked holder still uses it. */
+        hs->len |= HOLDER_OVERFLOW;
+        return;
+    }
+    hs->pid[len] = pid;
+    hs->len = (len + 1) | (hs->len & HOLDER_OVERFLOW);
+}
+
+static void holder_remove_locked(ntsync_region *r, ntsync_slot *slot, uint32_t pid)
+{
+    if (slot->holders_idx == NIL) {
+        return;
+    }
+    ntsync_holders *hs = ntsync_holders_at(r, slot->holders_idx);
+    uint32_t len = hs->len & ~HOLDER_OVERFLOW;
+
+    for (uint32_t i = 0; i < len && i < MAX_HOLDERS; i++) {
+        if (hs->pid[i] == pid) {
+            uint32_t last = (len < MAX_HOLDERS ? len : MAX_HOLDERS) - 1;
+            hs->pid[i] = hs->pid[last];
+            hs->pid[last] = 0;
+            hs->len = (last) | (hs->len & HOLDER_OVERFLOW);
+            return;
+        }
+    }
+}
+
+int32_t ntsync_retain(uint32_t handle)
+{
+    if ((handle & INDEX_MASK) == 0) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL) {
+        ntsync_lock_release(r);
+        return -EINVAL;
+    }
+    holder_add_locked(r, slot, (uint32_t)getpid());
+    ntsync_lock_release(r);
+    return 0;
+}
+
+int32_t ntsync_release(uint32_t handle)
+{
+    if ((handle & INDEX_MASK) == 0) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL) {
+        ntsync_lock_release(r);
+        return -EINVAL;
+    }
+    holder_remove_locked(r, slot, (uint32_t)getpid());
+    ntsync_lock_release(r);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Semaphores                                                          */
+/* ------------------------------------------------------------------ */
+
+int32_t ntsync_sem_release(uint32_t handle, uint32_t *count)
+{
+    if (count == NULL) {
+        return -EFAULT;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL || slot->obj_type != TYPE_SEM) {
+        return -EINVAL;
+    }
+
+    uint32_t add = *count;
+    uint64_t old;
+    for (;;) {
+        ntsync_stat_bump(7); /* signal_ops */
+        uint64_t w = ld64(&slot->w0);
+        uint32_t cur = (uint32_t)w;
+        uint32_t max = (uint32_t)(w >> 32);
+        /* Overflow leaves the state untouched (kernel -EOVERFLOW). */
+        if (add > max - cur) {
+            return -EOVERFLOW;
+        }
+        if (cas64(&slot->w0, w, ntsync_pack_sem(cur + add, max), &old)) {
+            ntsync_wake_waiters_if_any(r, handle & INDEX_MASK);
+            *count = cur;
+            return 0;
+        }
+    }
+}
+
+int32_t ntsync_sem_read(uint32_t handle, struct ntsync_sem_args *args)
+{
+    if (args == NULL) {
+        return -EFAULT;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL || slot->obj_type != TYPE_SEM) {
+        return -EINVAL;
+    }
+    uint64_t w = ld64(&slot->w0);
+    args->count = (uint32_t)w;
+    args->max = (uint32_t)(w >> 32);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Events                                                              */
+/* ------------------------------------------------------------------ */
+
+int32_t ntsync_event_set(uint32_t handle, uint32_t *prev)
+{
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL || slot->obj_type != TYPE_EVENT) {
+        return -EINVAL;
+    }
+
+    ntsync_stat_bump(7);
+    uint64_t old;
+    for (;;) {
+        uint64_t w = ld64(&slot->w0);
+        if ((uint32_t)w != 0) {
+            if (prev != NULL) {
+                *prev = (uint32_t)w;
+            }
+            return 0;
+        }
+        if (cas64(&slot->w0, w, w | 1ULL, &old)) {
+            break;
+        }
+    }
+    ntsync_wake_waiters_if_any(r, handle & INDEX_MASK);
+    if (prev != NULL) {
+        *prev = 0;
+    }
+    return 0;
+}
+
+int32_t ntsync_event_reset(uint32_t handle, uint32_t *prev)
+{
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL || slot->obj_type != TYPE_EVENT) {
+        return -EINVAL;
+    }
+
+    ntsync_stat_bump(7);
+    uint64_t old;
+    for (;;) {
+        uint64_t w = ld64(&slot->w0);
+        if ((uint32_t)w == 0) {
+            if (prev != NULL) {
+                *prev = 0;
+            }
+            return 0;
+        }
+        if (cas64(&slot->w0, w, w & ~1ULL, &old)) {
+            if (prev != NULL) {
+                *prev = (uint32_t)w;
+            }
+            return 0;
+        }
+    }
+}
+
+int32_t ntsync_event_pulse(uint32_t handle, uint32_t *prev)
+{
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    /* Rare and awkward for the packed-state fast path (two words are
+     * involved), so it runs under the region lock, like the kernel's pulse
+     * under wait_all_lock. */
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL || slot->obj_type != TYPE_EVENT) {
+        ntsync_lock_release(r);
+        return -EINVAL;
+    }
+
+    ntsync_stat_bump(7);
+    uint64_t w = ld64(&slot->w0);
+    uint32_t was = (uint32_t)w;
+    /* Bump the pulse sequence so a waiter that registered during this
+     * pulse still sees it as satisfied, then wake everyone currently
+     * registered and return to unsignaled. */
+    uint64_t d = ld64(&slot->d);
+    st64(&slot->d, d + 1);
+    st64(&slot->w0, w & ~1ULL);
+    ntsync_wake_object(r, handle & INDEX_MASK);
+    ntsync_lock_release(r);
+
+    if (prev != NULL) {
+        *prev = was;
+    }
+    return 0;
+}
+
+int32_t ntsync_event_read(uint32_t handle, struct ntsync_event_args *args)
+{
+    if (args == NULL) {
+        return -EFAULT;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL || slot->obj_type != TYPE_EVENT) {
+        return -EINVAL;
+    }
+    uint64_t w = ld64(&slot->w0);
+    args->manual = (uint32_t)(w >> 32);
+    args->signaled = (uint32_t)w;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Mutexes                                                             */
+/* ------------------------------------------------------------------ */
+
+int32_t ntsync_mutex_unlock(uint32_t handle, struct ntsync_mutex_args *args)
+{
+    if (args == NULL) {
+        return -EFAULT;
+    }
+    uint32_t owner = args->owner;
+    if (owner == 0) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL || slot->obj_type != TYPE_MUTEX) {
+        return -EINVAL;
+    }
+
+    ntsync_stat_bump(7);
+    uint64_t old;
+    for (;;) {
+        uint64_t w = ld64(&slot->w0);
+        uint32_t cur_owner = (uint32_t)w;
+        uint32_t hi = (uint32_t)(w >> 32);
+        uint32_t count = hi & 0x7FFFFFFF;
+        bool ownerdead = (hi >> 31) != 0;
+
+        if (cur_owner != owner) {
+            return -EPERM;
+        }
+        bool freed = (count == 1);
+        uint64_t next = ntsync_pack_mutex(freed ? 0 : owner, count - 1, ownerdead);
+        if (cas64(&slot->w0, w, next, &old)) {
+            if (freed) {
+                ntsync_wake_waiters_if_any(r, handle & INDEX_MASK);
+            }
+            args->count = count;
+            return 0;
+        }
+    }
+}
+
+int32_t ntsync_mutex_kill(uint32_t handle, uint32_t owner)
+{
+    if (owner == 0) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL || slot->obj_type != TYPE_MUTEX) {
+        return -EINVAL;
+    }
+
+    ntsync_stat_bump(7);
+    uint64_t old;
+    for (;;) {
+        uint64_t w = ld64(&slot->w0);
+        if ((uint32_t)w != owner) {
+            return -EPERM;
+        }
+        if (cas64(&slot->w0, w, ntsync_pack_mutex(0, 0, true), &old)) {
+            ntsync_wake_waiters_if_any(r, handle & INDEX_MASK);
+            return 0;
+        }
+    }
+}
+
+int32_t ntsync_mutex_read(uint32_t handle, struct ntsync_mutex_args *args)
+{
+    if (args == NULL) {
+        return -EFAULT;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL || slot->obj_type != TYPE_MUTEX) {
+        return -EINVAL;
+    }
+    uint64_t w = ld64(&slot->w0);
+    uint32_t hi = (uint32_t)(w >> 32);
+    args->count = hi & 0x7FFFFFFF;
+    args->owner = (uint32_t)w;
+    return (hi >> 31) != 0 ? -EOWNERDEAD : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Waits                                                               */
+/* ------------------------------------------------------------------ */
+
+static int32_t do_wait(struct ntsync_wait_args *args, bool all)
+{
+    if (args == NULL) {
+        return -EFAULT;
+    }
+    if (args->count == 0 || args->count > NTSYNC_MAX_WAIT_COUNT) {
+        return -EINVAL;
+    }
+    const uint32_t *objs = (const uint32_t *)(uintptr_t)args->objs;
+    if (objs == NULL) {
+        return -EFAULT;
+    }
+
+    uint32_t handles[NTSYNC_MAX_WAIT_COUNT];
+    uint32_t count = args->count;
+    memcpy(handles, objs, (size_t)count * sizeof(uint32_t));
+
+    bool realtime = (args->flags & NTSYNC_WAIT_REALTIME) != 0;
+    bool has_timeout = (args->timeout != UINT64_MAX);
+    int64_t timeout_ns = 0;
+    if (has_timeout) {
+        uint64_t now = ntsync_now_ns(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC);
+        timeout_ns = args->timeout > now ? (int64_t)(args->timeout - now) : 0;
+    }
+
+    ntsync_wait_result res =
+        all ? ntsync_engine_wait_all(handles, count, args->owner, has_timeout, timeout_ns,
+                                     realtime, args->alert)
+            : ntsync_engine_wait_any(handles, count, args->owner, has_timeout, timeout_ns,
+                                     realtime, args->alert);
+
+    switch (res.kind) {
+    case NTSYNC_WAIT_SIGNALED:
+        args->index = res.index;
+        return res.owner_dead ? -EOWNERDEAD : 0;
+    case NTSYNC_WAIT_TIMEOUT:
+        return -ETIMEDOUT;
+    default:
+        return -EINVAL;
+    }
+}
+
+int32_t ntsync_wait_any(struct ntsync_wait_args *args)
+{
+    return do_wait(args, false);
+}
+
+int32_t ntsync_wait_all(struct ntsync_wait_args *args)
+{
+    return do_wait(args, true);
+}
+
+/* ------------------------------------------------------------------ */
+/* Maintenance and diagnostics                                         */
+/* ------------------------------------------------------------------ */
+
+int32_t ntsync_sweep_dead(void)
+{
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+    uint32_t freed = ntsync_sweep_dead_locked(r);
+    ntsync_lock_release(r);
+    return (int32_t)freed;
+}
+
+int32_t ntsync_debug_stats(char *out, uint32_t out_len)
+{
+    if (out == NULL || out_len == 0) {
+        return -EINVAL;
+    }
+    int err = ntsync_diag_format(out, out_len);
+    return err == 0 ? 0 : -err;
+}
