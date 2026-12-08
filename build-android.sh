@@ -75,8 +75,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# 没给动作时默认编译动态库
+# 没给任何动作时默认编译动态库。
+# 只给 --test 时也把库一起编：CI 里一条命令要产出 .so 和测试程序，
+# 而测试程序虽然自带库源码、不依赖 .so，但用户几乎总是两个都要。
 if [[ ${DO_BUILD} -eq 0 && ${DO_TEST} -eq 0 && ${DO_CLEAN} -eq 0 && -z "${INSTALL_DIR}" ]]; then
+  DO_BUILD=1
+elif [[ ${DO_BUILD} -eq 0 && ${DO_TEST} -eq 1 ]]; then
   DO_BUILD=1
 fi
 
@@ -126,6 +130,29 @@ LDFLAGS=(
   -Wl,--build-id=sha1
 )
 
+# 16 KB 页对齐是 Google Play 对 64 位原生库的硬要求。
+# NDK r28 起默认按 16 KB 链接，r27 及更早默认仍是 4 KB，要显式给链接参数。
+# 版本从编译器旁边的 source.properties 读（NDK 根目录下，形如
+# "Pkg.Revision = 27.3.13750724"），取主版本号比较；读不到就按新版处理，
+# 由下面的对齐校验兜底。
+# ccDir 是 <ndk>/toolchains/llvm/prebuilt/<host>/bin，source.properties 在 <ndk> 根。
+# 逐级上溯找它，比数 dirname 层数可靠：NDK 的 prebuilt 目录名随宿主平台变
+# （linux-x86_64 / darwin-x86_64），层数写死容易错。
+ndkSourceProps=""
+_cur="${ccDir}"
+for _ in 1 2 3 4 5 6 7 8; do
+  if [[ -f "${_cur}/source.properties" ]]; then
+    ndkSourceProps="${_cur}/source.properties"
+    break
+  fi
+  _cur="$(dirname "${_cur}")"
+done
+ndkMajor="$(sed -n 's/^Pkg\.Revision *= *\([0-9]\+\).*/\1/p' "${ndkSourceProps}" 2>/dev/null)"
+if [[ -n "${ndkMajor}" ]] && ((10#${ndkMajor} < 28)); then
+  echo "NDK r${ndkMajor}：显式要求 16 KB 页对齐"
+  LDFLAGS+=("-Wl,-z,max-page-size=16384")
+fi
+
 sources() {
   # 只取 src 下的实现文件，顺序无所谓
   printf '%s\n' "${scriptDir}"/src/*.c
@@ -154,6 +181,7 @@ build_one() {
       if ! "${READELF_BIN}" -lW "${_so}" | awk '/LOAD/{print $NF}' | grep -qx '0x4000'; then
         echo "错误：LOAD 段没有 16 KB 对齐（要求 0x4000）" >&2
         "${READELF_BIN}" -lW "${_so}" | awk '/LOAD/{print "  LOAD align " $NF}' >&2
+        echo "  用 NDK r28 以上，或手动加 -Wl,-z,max-page-size=16384" >&2
         exit 1
       fi
       ;;

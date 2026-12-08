@@ -7,12 +7,14 @@ on:
   workflow_dispatch:
 
 env:
+  # API 28 是 NDK 支持的最低常用等级，也是 Wine 的 Android 目标
   API_LEVEL: "28"
 
 jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - triple: aarch64-linux-android
@@ -27,25 +29,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve Android NDK path
+      # GitHub 的 runner 自带多个 NDK，ANDROID_NDK_LATEST_HOME 指向最新的那个。
+      # 不硬编码版本号：本项目的 build-android.sh 会自己读 source.properties
+      # 判断要不要补 16 KB 页对齐的链接参数，r27 和 r28+ 都能用。
+      - name: Resolve Android NDK
         run: |
-          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-$ANDROID_HOME/ndk-bundle}}"
-          if [ -z "$NDK" ]; then
-            NDK=$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            NDK="$ANDROID_NDK_LATEST_HOME"
+          elif [ -n "${ANDROID_NDK_HOME:-}" ]; then
+            NDK="$ANDROID_NDK_HOME"
+          elif [ -n "${ANDROID_NDK_ROOT:-}" ]; then
+            NDK="$ANDROID_NDK_ROOT"
+          else
+            NDK=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)
           fi
+
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "找不到 Android NDK，检查 ANDROID_HOME=$ANDROID_HOME" >&2
+            ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "NDK => $NDK"
+          sed -n 's/^Pkg\.Revision *= */NDK 版本 => /p' "$NDK/source.properties" 2>/dev/null || true
           echo "NDK_BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
 
-      - name: Build libntsync_android.so
+      - name: Build library and device tests
         run: |
           ./build-android.sh \
             --cc "$NDK_BIN/${{ matrix.cc }}${{ env.API_LEVEL }}-clang" \
-            --target ${{ matrix.target }}
-
-      - name: Build device test binaries
-        run: |
-          ./build-android.sh \
-            --cc "$NDK_BIN/${{ matrix.cc }}${{ env.API_LEVEL }}-clang" \
-            --target ${{ matrix.target }} \
+            --target "${{ matrix.triple }}" \
             --test
 
       - name: Upload artifacts
@@ -53,8 +66,8 @@ jobs:
         with:
           name: ntsync-${{ matrix.abi }}
           path: |
-            build/${{ matrix.target }}/libntsync_android.so
-            build/${{ matrix.target }}/test_ntsync
-            build/${{ matrix.target }}/test_stress
+            build/${{ matrix.triple }}/libntsync_android.so
+            build/${{ matrix.triple }}/test_ntsync
+            build/${{ matrix.triple }}/test_stress
             include/ntsync_user.h
           if-no-files-found: error
