@@ -107,6 +107,7 @@ uint32_t ntsync_node_alloc(ntsync_region *r)
     node->obj_next = NIL;
     node->next_free = NIL;
     node->pid = (uint32_t)getpid();
+    node->pulse = 0;
     node->wake_ts = 0;
     /* seq is deliberately not reset: it is the futex word, and a waiter
      * samples it under the lock before sleeping. Bumping it on every
@@ -123,6 +124,7 @@ void ntsync_node_free(ntsync_region *r, uint32_t index)
 
     node->in_use = 0;
     node->registered = 0;
+    node->pulse = 0;
     node->obj = NIL;
     node->next_free = h->node_free_head;
     h->node_free_head = index;
@@ -194,6 +196,43 @@ void ntsync_wake_object(ntsync_region *r, uint32_t obj)
         __atomic_fetch_add(&head->seq, 1u, __ATOMIC_RELEASE);
         syscall(SYS_futex, &head->seq, FUTEX_WAKE, 1, NULL, NULL, 0);
 
+        index = next;
+    }
+}
+
+/*
+ * Deliver a pulse to the waiters already registered on this object, the
+ * way the kernel does it under the object lock: an auto-reset event hands
+ * its pulse to exactly one waiter, a manual-reset event wakes every
+ * registered one. The mark lands on each waiter's own node - a shared
+ * state word cannot express "you, specifically, were pulsed", and after the
+ * walk nothing observable remains on the slot. Caller holds the region
+ * lock.
+ */
+void ntsync_pulse_deliver(ntsync_region *r, uint32_t obj, bool manual)
+{
+    ntsync_slot *slot = ntsync_slot_at(r, obj);
+    uint32_t index = slot->waiter_head;
+    bool debug = ntsync_debug_enabled();
+
+    while (index != NIL) {
+        ntsync_node *node = ntsync_node_at(r, index);
+        uint32_t next = node->obj_next;
+        uint32_t word = node->wait_word;
+
+        node->pulse = 1;
+        ntsync_node_detach(r, index);
+
+        ntsync_node *head = ntsync_node_at(r, word);
+        if (debug) {
+            head->wake_ts = ntsync_now_ns(CLOCK_MONOTONIC);
+        }
+        __atomic_fetch_add(&head->seq, 1u, __ATOMIC_RELEASE);
+        syscall(SYS_futex, &head->seq, FUTEX_WAKE, 1, NULL, NULL, 0);
+
+        if (!manual) {
+            break;
+        }
         index = next;
     }
 }
@@ -290,8 +329,12 @@ uint64_t ntsync_pack_event(bool signaled, bool manual)
  * mutating it. Lock-free: this is the read-only peek the spin path uses
  * before attempting a real CAS, so that N spinners do not turn one object
  * word into a ping-pong that slows down the owner they are waiting for.
+ *
+ * Events deliberately answer from the signaled bit alone: pulse delivery is
+ * per-waiter (node->pulse), not a shared state, matching the kernel where a
+ * pulse wakes the queue and nothing observable survives it.
  */
-bool ntsync_is_locked(const ntsync_slot *slot, uint32_t owner, uint64_t entry_seq)
+bool ntsync_is_locked(const ntsync_slot *slot, uint32_t owner)
 {
     uint64_t w = ld64(&slot->w0);
 
@@ -304,7 +347,7 @@ bool ntsync_is_locked(const ntsync_slot *slot, uint32_t owner, uint64_t entry_se
         return (cur_owner == 0 || cur_owner == owner) && count < 0x7FFFFFFF;
     }
     case TYPE_EVENT:
-        return (uint32_t)w != 0 || ld64(&slot->d) != entry_seq;
+        return (uint32_t)w != 0;
     default:
         return false;
     }
@@ -314,8 +357,7 @@ bool ntsync_is_locked(const ntsync_slot *slot, uint32_t owner, uint64_t entry_se
  * Attempt to acquire an object with a lock-free CAS. Returns true and sets
  * *owner_dead_out on success, false when the object is not acquirable.
  */
-bool ntsync_try_acquire(ntsync_slot *slot, uint32_t owner, uint64_t entry_seq,
-                        bool *owner_dead_out)
+bool ntsync_try_acquire(ntsync_slot *slot, uint32_t owner, bool *owner_dead_out)
 {
     uint64_t old;
 
@@ -368,32 +410,20 @@ bool ntsync_try_acquire(ntsync_slot *slot, uint32_t owner, uint64_t entry_seq,
 
     case TYPE_EVENT: {
         uint64_t w = ld64(&slot->w0);
-        if ((uint32_t)w != 0) {
-            if ((uint32_t)(w >> 32) == 0) {
-                /* Auto-reset: claim it. */
-                for (;;) {
-                    w = ld64(&slot->w0);
-                    if ((uint32_t)w == 0) {
-                        break; /* lost the race; fall through to pulse check */
-                    }
-                    if (cas64(&slot->w0, w, w & ~1ULL, &old)) {
-                        *owner_dead_out = false;
-                        return true;
-                    }
-                }
-            } else {
-                /* Manual-reset: stays signaled, nothing to consume. */
+        if ((uint32_t)w == 0) {
+            return false;
+        }
+        if ((uint32_t)(w >> 32) == 0) {
+            /* Auto-reset: claim it. */
+            if (cas64(&slot->w0, w, w & ~1ULL, &old)) {
                 *owner_dead_out = false;
                 return true;
             }
+            return false;
         }
-        if (ld64(&slot->d) != entry_seq) {
-            /* Pulsed while we were waiting: satisfied, and the pulse
-             * already left the event unsignaled, so nothing to reset. */
-            *owner_dead_out = false;
-            return true;
-        }
-        return false;
+        /* Manual-reset: stays signaled, nothing to consume. */
+        *owner_dead_out = false;
+        return true;
     }
 
     default:

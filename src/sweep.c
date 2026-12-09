@@ -240,6 +240,10 @@ static uint32_t reap_dead_locked(ntsync_region *r, const dead_cand *cands, const
                 if (h_idx != NIL) {
                     ntsync_holder_free(r, h_idx);
                 }
+                /* The object is gone for every process, not just for the
+                 * registered waiters woken below: poll consumers re-validate
+                 * by handle and need the edge announced too. */
+                ntsync_doorbell(r, c->index);
                 ntsync_wake_object(r, c->index);
                 freed++;
             }

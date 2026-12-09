@@ -348,7 +348,7 @@ void ntsync_debug_dump_stuck_wait(ntsync_region *r, const uint32_t *handles, uin
                          (unsigned long long)ld64(&slot->d), slot->pid,
                          (int)ntsync_pid_alive(slot->pid), slot->generation,
                          slot->waiter_head != NIL,
-                         (int)ntsync_is_locked(slot, owner, ld64(&slot->d)));
+                         (int)ntsync_is_locked(slot, owner));
     }
     ntsync_lock_release(r);
 }

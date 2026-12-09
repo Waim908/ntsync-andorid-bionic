@@ -40,6 +40,7 @@
  * before anyone else can use the lock. Repair is written to be safe
  * against *any* interrupted state, not against one specific crash point.
  */
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -51,6 +52,52 @@
 #include <linux/futex.h>
 
 #include "ntsync_internal.h"
+
+/*
+ * SIGUSR1 deferral while the region lock is held.
+ *
+ * Wine suspends threads by sending SIGUSR1; the handler parks the thread
+ * until the server resumes it. A thread suspended *inside* a region
+ * critical section leaves the lock held by a living process - the theft
+ * logic below only fires on ESRCH, so every other process on the region
+ * would wait on a lock nobody can release until some unrelated resume
+ * happens. The lock owner's critical sections are microseconds long, so
+ * deferring the signal across exactly that window costs nothing and closes
+ * the wedge entirely: the signal lands the moment the lock is released and
+ * the restore call unblocks it.
+ *
+ * The mask is taken at entry to ntsync_lock_acquire (so a contender also
+ * defers suspension while parked on the lock futex - harmless: its
+ * EINTR wakeups stop, but the 2 ms park timeout still bounds the loop) and
+ * restored on every exit path, including the failure returns, so a thread
+ * never walks out of the library with a signal silently blocked.
+ * NTSYNC_NO_SIGUSR1_BLOCK=1 opts out (measurably cheaper lock path for
+ * processes that never receive Wine's SIGUSR1).
+ */
+static _Thread_local sigset_t t_saved_mask;
+static _Thread_local bool t_mask_held;
+
+static void sigusr1_block(void)
+{
+    if (t_mask_held || !ntsync_sigusr1_block_enabled()) {
+        return;
+    }
+    sigset_t m;
+    sigemptyset(&m);
+    sigaddset(&m, SIGUSR1);
+    if (pthread_sigmask(SIG_BLOCK, &m, &t_saved_mask) == 0) {
+        t_mask_held = true;
+    }
+}
+
+static void sigusr1_restore(void)
+{
+    if (!t_mask_held) {
+        return;
+    }
+    t_mask_held = false;
+    pthread_sigmask(SIG_SETMASK, &t_saved_mask, NULL);
+}
 
 /* How long a contender parks before re-checking owner liveness. Short
  * enough that a crash is noticed quickly, long enough that a normal
@@ -128,6 +175,8 @@ int ntsync_lock_acquire(ntsync_region *r)
     uint32_t self_tid = ntsync_current_tid();
     int steals = 0;
 
+    sigusr1_block();
+
     for (;;) {
         uint32_t expected = 0;
         if (__atomic_compare_exchange_n(&lock->word, &expected, 1u, false,
@@ -149,7 +198,8 @@ int ntsync_lock_acquire(ntsync_region *r)
         if (owner == self_pid && ld32(&lock->owner_tid) == self_tid) {
             /* We already hold it. That is a caller bug (re-entering the
              * region lock), and blocking would deadlock the process, so
-             * fail loudly instead of hanging. */
+             * fail loudly instead of hanging. The mask stays blocked: the
+             * outer section is still live and still owns it. */
             return EDEADLK;
         }
 
@@ -158,6 +208,7 @@ int ntsync_lock_acquire(ntsync_region *r)
             continue; /* released while we were on our way to sleep */
         }
         if (err != 0 && err != ETIMEDOUT && err != EINTR) {
+            sigusr1_restore();
             return -err;
         }
 
@@ -221,4 +272,9 @@ void ntsync_lock_release(ntsync_region *r)
     st32_relaxed(&lock->owner_tid, 0);
     __atomic_store_n(&lock->word, 0u, __ATOMIC_RELEASE);
     futex_wake_one(&lock->word);
+
+    /* Unmask only after the lock is truly gone: a pending SIGUSR1 lands on
+     * the way out of the section, and if the handler suspends this thread
+     * it does so without owning the region. */
+    sigusr1_restore();
 }

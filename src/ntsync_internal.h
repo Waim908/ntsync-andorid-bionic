@@ -40,10 +40,16 @@
 /* "ntsyc_c" - distinct from the Rust implementation's magic so the two
  * libraries can never mistake each other's region for their own. */
 #define NTSYNC_MAGIC 0x6E7473796E635F63ULL
-#define NTSYNC_VERSION 1u
+/* v2: region nonce (split-brain guard) + per-object doorbell fds. A v1 file
+ * is never read by this build: the version is part of the filename and is
+ * rechecked in the header. */
+#define NTSYNC_VERSION 2u
 
 #define SLOT_COUNT 16384u
-#define NODE_COUNT 8192u
+/* v2 doubles the node pool: wineserver-side armed waits (ntsync_arm) hold
+ * nodes for as long as a queue entry lives, not just for one blocking
+ * call. */
+#define NODE_COUNT 16384u
 #define HOLDER_COUNT 2048u
 
 #define INDEX_BITS 14u /* log2(SLOT_COUNT) */
@@ -122,6 +128,8 @@ typedef struct ntsync_node {
     uint32_t obj_next;
     uint32_t next_free;   /* free list link */
     uint32_t pid;         /* owner pid, for sweep_dead */
+    uint32_t pulse;       /* 1 when a pulse was delivered to this waiter */
+    uint32_t reserved;
     uint64_t wake_ts;     /* CLOCK_MONOTONIC ns of the last wake (debug) */
 } ntsync_node;
 
@@ -195,8 +203,17 @@ typedef struct ntsync_header {
 
     uint64_t sweep_ns; /* CLOCK_MONOTONIC ns of the last auto-sweep claim */
 
+    /* Random id chosen when the region is created. Handles name slots, not
+     * regions: two processes that end up on different region files (a
+     * $TMPDIR mismatch, or a file unlinked and recreated under them) would
+     * otherwise silently operate on unrelated slots that happen to share an
+     * index and generation. The integrating side reads the nonce after
+     * ntsync_init and again after every handle it receives from another
+     * process, and must treat a mismatch as an unusable region. */
+    uint32_t nonce;
+
     ntsync_lock lock;
-    uint32_t reserved[64];
+    uint32_t reserved[63];
 } ntsync_header;
 
 _Static_assert(sizeof(ntsync_slot) == 64, "slot must be one cache line");
@@ -293,11 +310,13 @@ void ntsync_node_detach(ntsync_region *r, uint32_t index);
 void ntsync_node_register(ntsync_region *r, uint32_t index, uint32_t obj, uint32_t wait_word);
 void ntsync_wake_object(ntsync_region *r, uint32_t obj);
 void ntsync_wake_waiters_if_any(ntsync_region *r, uint32_t obj);
+/* Pulse delivery to the registered waiters of an event (caller holds the
+ * region lock): auto marks one node, manual marks all of them. */
+void ntsync_pulse_deliver(ntsync_region *r, uint32_t obj, bool manual);
 uint32_t ntsync_holder_alloc(ntsync_region *r);
 void ntsync_holder_free(ntsync_region *r, uint32_t index);
-bool ntsync_is_locked(const ntsync_slot *slot, uint32_t owner, uint64_t entry_seq);
-bool ntsync_try_acquire(ntsync_slot *slot, uint32_t owner, uint64_t entry_seq,
-                        bool *owner_dead_out);
+bool ntsync_is_locked(const ntsync_slot *slot, uint32_t owner);
+bool ntsync_try_acquire(ntsync_slot *slot, uint32_t owner, bool *owner_dead_out);
 void ntsync_rollback_acquire(ntsync_slot *slot, uint32_t owner, bool owner_dead_was);
 
 /* Packed per-object state words (see the layout comment on ntsync_slot). */
@@ -308,6 +327,30 @@ uint64_t ntsync_pack_event(bool signaled, bool manual);
 /* sweep.c */
 uint32_t ntsync_sweep_dead_locked(ntsync_region *r);
 void ntsync_auto_sweep(ntsync_region *r);
+
+/* fdtable.c - process-local doorbell fd bindings.
+ *
+ * A doorbell fd is an eventfd bound to a slot index in this process only.
+ * Every transition that makes an object satisfiable writes one token to it
+ * (monotonic: a token per edge, never drained by the writer). A consumer
+ * polls it, drains it, then re-checks and acquires through the ordinary
+ * non-blocking wait path. A spurious token only costs one re-check; a lost
+ * one cannot happen on a state edge, because the write follows the CAS that
+ * created the edge. A process that never bound an fd simply does not write
+ * the doorbell; its transitions are still seen by every bound process.
+ *
+ * Bindings are reference counted per slot: bind again with a redundant fd
+ * (the same eventfd description arriving a second time) closes the extra fd
+ * number and bumps the count; unbind at zero closes and clears. Rebinding
+ * with a different generation replaces the entry outright. */
+int ntsync_fdtable_ref(uint32_t index, uint32_t gen, int fd);
+int ntsync_fdtable_unref(uint32_t index);
+int ntsync_fdtable_get(uint32_t index, uint32_t gen); /* -1 if absent/stale */
+/* Write one doorbell token if this process has a live binding for index. */
+void ntsync_doorbell(ntsync_region *r, uint32_t index);
+/* Create an eventfd, bind it to the slot, seed one token when the object is
+ * already satisfiable. Returns the fd or -errno. */
+int32_t ntsync_doorbell_open(ntsync_region *r, ntsync_slot *slot, uint32_t index, int *out_fd);
 
 /* diag.c */
 bool ntsync_debug_enabled(void);
@@ -348,6 +391,8 @@ ntsync_wait_result ntsync_engine_wait_any(const uint32_t *handles, uint32_t coun
 ntsync_wait_result ntsync_engine_wait_all(const uint32_t *handles, uint32_t count,
                                           uint32_t owner, bool has_timeout, int64_t timeout_ns,
                                           bool realtime, uint32_t alert);
+ntsync_wait_result ntsync_engine_try(const uint32_t *handles, uint32_t count, uint32_t owner,
+                                     bool all);
 
 /* Process liveness: kill(pid, 0), with ESRCH meaning gone. EPERM means the
  * process exists but belongs to another uid (a Wine helper can legitimately

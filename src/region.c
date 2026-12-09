@@ -170,6 +170,19 @@ static void init_header(ntsync_region *r)
     h->holder_fresh = 0;
     h->next_scan = 0;
     h->sweep_ns = 0;
+    /* Region identity for the split-brain check (see ntsync_user.h).
+     * arc4random is in bionic's stdlib and glibc >= 2.36; the fallback is
+     * only for older host glibc used to run the unit tests. */
+#if defined(__BIONIC__) || !defined(__GLIBC__) || __GLIBC__ > 2 || \
+    (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 36)
+    h->nonce = arc4random();
+#else
+    {
+        uint64_t mix = ntsync_now_ns(CLOCK_MONOTONIC) ^
+                       ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&h;
+        h->nonce = (uint32_t)(mix ^ (mix >> 32));
+    }
+#endif
     init_lock(&h->lock);
 
     /* Reserve slot 0: handle 0 is the "no alert" sentinel in

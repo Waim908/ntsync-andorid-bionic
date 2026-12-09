@@ -159,6 +159,10 @@ int32_t ntsync_close(uint32_t handle)
     if (h_idx != NIL) {
         ntsync_holder_free(r, h_idx);
     }
+    /* Doorbell first: poll consumers re-validate by handle and must see
+     * this object disappearing, not just a node wake for registered
+     * waiters. */
+    ntsync_doorbell(r, handle & INDEX_MASK);
     ntsync_wake_object(r, handle & INDEX_MASK);
     ntsync_lock_release(r);
     return 0;
@@ -303,6 +307,9 @@ int32_t ntsync_sem_release(uint32_t handle, uint32_t *count)
             return -EOVERFLOW;
         }
         if (cas64(&slot->w0, w, ntsync_pack_sem(cur + add, max), &old)) {
+            if (cur == 0) {
+                ntsync_doorbell(r, handle & INDEX_MASK); /* edge: empty -> tokens */
+            }
             ntsync_wake_waiters_if_any(r, handle & INDEX_MASK);
             *count = cur;
             return 0;
@@ -355,6 +362,7 @@ int32_t ntsync_event_set(uint32_t handle, uint32_t *prev)
             return 0;
         }
         if (cas64(&slot->w0, w, w | 1ULL, &old)) {
+            ntsync_doorbell(r, handle & INDEX_MASK); /* edge: unsignaled -> signaled */
             break;
         }
     }
@@ -417,13 +425,16 @@ int32_t ntsync_event_pulse(uint32_t handle, uint32_t *prev)
     ntsync_stat_bump(7);
     uint64_t w = ld64(&slot->w0);
     uint32_t was = (uint32_t)w;
-    /* Bump the pulse sequence so a waiter that registered during this
-     * pulse still sees it as satisfied, then wake everyone currently
-     * registered and return to unsignaled. */
-    uint64_t d = ld64(&slot->d);
-    st64(&slot->d, d + 1);
+    bool manual = ((uint32_t)(w >> 32)) != 0;
+    /* Kernel pulse semantics: clear the signaled bit and deliver straight
+     * to the waiters queued right now - one for an auto-reset event, every
+     * one for a manual. Nothing observable survives the pulse: a late
+     * joiner sees an unsignaled event, like the driver. The d counter is
+     * diagnostic only. */
     st64(&slot->w0, w & ~1ULL);
-    ntsync_wake_object(r, handle & INDEX_MASK);
+    st64(&slot->d, ld64(&slot->d) + 1);
+    ntsync_doorbell(r, handle & INDEX_MASK);
+    ntsync_pulse_deliver(r, handle & INDEX_MASK, manual);
     ntsync_lock_release(r);
 
     if (prev != NULL) {
@@ -489,6 +500,7 @@ int32_t ntsync_mutex_unlock(uint32_t handle, struct ntsync_mutex_args *args)
         uint64_t next = ntsync_pack_mutex(freed ? 0 : owner, count - 1, ownerdead);
         if (cas64(&slot->w0, w, next, &old)) {
             if (freed) {
+                ntsync_doorbell(r, handle & INDEX_MASK); /* edge: locked -> free */
                 ntsync_wake_waiters_if_any(r, handle & INDEX_MASK);
             }
             args->count = count;
@@ -519,6 +531,7 @@ int32_t ntsync_mutex_kill(uint32_t handle, uint32_t owner)
             return -EPERM;
         }
         if (cas64(&slot->w0, w, ntsync_pack_mutex(0, 0, true), &old)) {
+            ntsync_doorbell(r, handle & INDEX_MASK); /* abandoned is acquirable */
             ntsync_wake_waiters_if_any(r, handle & INDEX_MASK);
             return 0;
         }
@@ -554,17 +567,25 @@ static int32_t do_wait(struct ntsync_wait_args *args, bool all)
     if (args == NULL) {
         return -EFAULT;
     }
-    if (args->count == 0 || args->count > NTSYNC_MAX_WAIT_COUNT) {
+    /* Kernel setup_wait validation, order included: pad and unknown flag
+     * bits are rejected before anything else is looked at, owner must be
+     * non-zero even when the set holds no mutex, count 0 is a valid wait. */
+    if (args->pad != 0 || (args->flags & ~NTSYNC_WAIT_REALTIME) != 0) {
+        return -EINVAL;
+    }
+    if (args->owner == 0 || args->count > NTSYNC_MAX_WAIT_COUNT) {
         return -EINVAL;
     }
     const uint32_t *objs = (const uint32_t *)(uintptr_t)args->objs;
-    if (objs == NULL) {
+    if (objs == NULL && args->count > 0) {
         return -EFAULT;
     }
 
     uint32_t handles[NTSYNC_MAX_WAIT_COUNT];
     uint32_t count = args->count;
-    memcpy(handles, objs, (size_t)count * sizeof(uint32_t));
+    if (count > 0) {
+        memcpy(handles, objs, (size_t)count * sizeof(uint32_t));
+    }
 
     bool realtime = (args->flags & NTSYNC_WAIT_REALTIME) != 0;
     bool has_timeout = (args->timeout != UINT64_MAX);
@@ -599,6 +620,134 @@ int32_t ntsync_wait_any(struct ntsync_wait_args *args)
 int32_t ntsync_wait_all(struct ntsync_wait_args *args)
 {
     return do_wait(args, true);
+}
+
+/* ------------------------------------------------------------------ */
+/* Doorbell fds (poll-able view for a wineserver select loop)          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A doorbell is a process-local eventfd bound to one slot: it receives one
+ * token on every edge that makes the object satisfiable (see fdtable.c).
+ * The object identity in this library stays the u32 handle; the fd exists
+ * only so that a poll()/select() based wait loop - wineserver's shape -
+ * can notice transitions it does not perform itself. The kernel driver has
+ * no equivalent (its object fds are not pollable); nothing in Wine may
+ * read, write or steal tokens from these fds except through the library.
+ */
+
+int32_t ntsync_obj_fd(uint32_t handle, int *out_fd)
+{
+    if (out_fd == NULL) {
+        return -EFAULT;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL) {
+        return -EINVAL;
+    }
+
+    uint32_t index = handle & INDEX_MASK;
+    int stored = ntsync_fdtable_ref(index, slot->generation, -1);
+    if (stored >= 0) {
+        /* Already bound in this process: one reference per caller, all
+         * sharing the stored number. */
+        *out_fd = stored;
+        return 0;
+    }
+    return ntsync_doorbell_open(r, slot, index, out_fd);
+}
+
+int32_t ntsync_bind_fd(int fd, uint32_t handle)
+{
+    if (fd < 0) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL) {
+        return -EINVAL;
+    }
+    int stored = ntsync_fdtable_ref(handle & INDEX_MASK, slot->generation, fd);
+    return stored < 0 ? stored : 0;
+}
+
+int32_t ntsync_unbind_fd(uint32_t handle)
+{
+    uint32_t index = handle & INDEX_MASK;
+    if (index == 0) {
+        return -EINVAL;
+    }
+    int refs = ntsync_fdtable_unref(index);
+    return refs < 0 ? refs : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Non-blocking acquire (poll-then-acquire consumer half)              */
+/* ------------------------------------------------------------------ */
+
+int32_t ntsync_try_wait(uint32_t count, const uint32_t *objs, uint32_t all,
+                        uint32_t owner, uint32_t *index, uint32_t *owner_dead)
+{
+    if (objs == NULL && count > 0) {
+        return -EFAULT;
+    }
+    if (index == NULL) {
+        return -EFAULT;
+    }
+    ntsync_wait_result res = ntsync_engine_try(objs, count, owner, all != 0);
+    switch (res.kind) {
+    case NTSYNC_WAIT_SIGNALED:
+        *index = res.index;
+        if (owner_dead != NULL) {
+            *owner_dead = res.owner_dead ? 1 : 0;
+        }
+        return res.owner_dead ? -EOWNERDEAD : 0;
+    case NTSYNC_WAIT_TIMEOUT:
+        return -ETIMEDOUT;
+    default:
+        return -EINVAL;
+    }
+}
+
+int32_t ntsync_obj_seq(uint32_t handle, uint64_t *out_seq)
+{
+    if (out_seq == NULL) {
+        return -EFAULT;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL) {
+        return -EINVAL;
+    }
+    *out_seq = slot->obj_type == TYPE_EVENT ? ld64(&slot->d) : 0;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Region identity                                                     */
+/* ------------------------------------------------------------------ */
+
+int32_t ntsync_region_nonce(uint32_t *out)
+{
+    if (out == NULL) {
+        return -EFAULT;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    *out = ntsync_hdr(r)->nonce;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */

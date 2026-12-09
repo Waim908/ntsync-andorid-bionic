@@ -38,6 +38,7 @@
  * the store buffer past the state load (StoreLoad reordering), so the
  * signaler's CAS-then-read could still see NIL. The fence orders the two.
  */
+#include <pthread.h>
 #include <sched.h>
 #include <string.h>
 #include <time.h>
@@ -105,19 +106,48 @@ static void nodes_cleanup(ntsync_region *r, node_set *set)
 }
 
 /*
- * Try to satisfy the wait right now (lock-free). Returns true and fills
- * *out when the wait is done; false means "not satisfiable at this
- * instant". Handles must have been validated by the caller.
+ * Try to satisfy the wait right now. Returns true and fills *out when the
+ * wait is done; false means "not satisfiable at this instant". Handles must
+ * have been validated by the caller.
+ *
+ * nodes_idx (NIL entry or NULL array = "not registered") carries the
+ * waiter's own node per object: a pulse delivered to this waiter is an
+ * acquire of that event, and the mark is consumed here. A caller in the
+ * unregistered fast pass passes NULL and simply cannot see pulses that
+ * landed before it joined the queue - exactly the kernel's rule, where a
+ * pulse wakes the waiters that were queued at pulse time and nothing else.
  */
+static bool waiter_pulsed(ntsync_region *r, const uint32_t *nodes_idx, uint32_t i, bool consume)
+{
+    if (nodes_idx == NULL || nodes_idx[i] == NIL) {
+        return false;
+    }
+    ntsync_node *n = ntsync_node_at(r, nodes_idx[i]);
+    if (!n->pulse) {
+        return false;
+    }
+    if (consume) {
+        n->pulse = 0;
+    }
+    return true;
+}
+
 static bool try_satisfy(ntsync_region *r, const uint32_t *handles, uint32_t count,
-                        uint32_t owner, const uint64_t *entry_seqs, bool all,
-                        ntsync_wait_result *out)
+                        uint32_t owner, bool all, bool locked,
+                        const uint32_t *nodes_idx, ntsync_wait_result *out)
 {
     if (!all) {
         for (uint32_t i = 0; i < count; i++) {
             ntsync_slot *slot = ntsync_slot_at(r, handles[i] & INDEX_MASK);
+            if (slot->obj_type == TYPE_EVENT &&
+                waiter_pulsed(r, nodes_idx, i, true)) {
+                out->kind = NTSYNC_WAIT_SIGNALED;
+                out->index = i;
+                out->owner_dead = false;
+                return true;
+            }
             bool dead = false;
-            if (ntsync_try_acquire(slot, owner, entry_seqs[i], &dead)) {
+            if (ntsync_try_acquire(slot, owner, &dead)) {
                 out->kind = NTSYNC_WAIT_SIGNALED;
                 out->index = i;
                 out->owner_dead = dead;
@@ -134,22 +164,49 @@ static bool try_satisfy(ntsync_region *r, const uint32_t *handles, uint32_t coun
      * or none of them. */
     uint32_t acquired_index[NTSYNC_MAX_WAIT_COUNT];
     bool acquired_dead[NTSYNC_MAX_WAIT_COUNT];
+    bool acquired_pulse[NTSYNC_MAX_WAIT_COUNT];
     uint32_t n_acquired = 0;
     bool owner_dead = false;
 
     for (uint32_t i = 0; i < count; i++) {
         ntsync_slot *slot = ntsync_slot_at(r, handles[i] & INDEX_MASK);
+        bool pulsed = slot->obj_type == TYPE_EVENT &&
+                      waiter_pulsed(r, nodes_idx, i, true);
         bool dead = false;
-        if (ntsync_try_acquire(slot, owner, entry_seqs[i], &dead)) {
-            owner_dead = owner_dead || dead;
+        if (pulsed || ntsync_try_acquire(slot, owner, &dead)) {
+            owner_dead = owner_dead || (!pulsed && dead);
             acquired_index[n_acquired] = i;
-            acquired_dead[n_acquired] = dead;
+            acquired_dead[n_acquired] = !pulsed && dead;
+            acquired_pulse[n_acquired] = pulsed;
             n_acquired++;
         } else {
+            /* Roll back, then announce the restored edges. A rollback puts
+             * each object back into the state that satisfies a wait, and a
+             * waiter may well have registered on it between our acquire and
+             * the failure below: without this walk - exactly the lost
+             * wakeup every other signal path avoids by contract - such a
+             * waiter sleeps until its timeout. The kernel has no rollback
+             * fast path at all (wait_all_lock covers the whole commit), so
+             * this is the userspace equivalent of "only commit when all are
+             * ready, and wake whoever the un-commit freed". */
             for (uint32_t k = 0; k < n_acquired; k++) {
-                ntsync_slot *prev =
-                    ntsync_slot_at(r, handles[acquired_index[k]] & INDEX_MASK);
+                uint32_t i2 = acquired_index[k];
+                if (acquired_pulse[k]) {
+                    /* The delivery belongs to this waiter; it was consumed
+                     * speculatively, so put it back and tell nobody. */
+                    ntsync_node *n = ntsync_node_at(r, nodes_idx[i2]);
+                    n->pulse = 1;
+                    continue;
+                }
+                uint32_t idx = handles[i2] & INDEX_MASK;
+                ntsync_slot *prev = ntsync_slot_at(r, idx);
                 ntsync_rollback_acquire(prev, owner, acquired_dead[k]);
+                ntsync_doorbell(r, idx);
+                if (locked) {
+                    ntsync_wake_object(r, idx);
+                } else {
+                    ntsync_wake_waiters_if_any(r, idx);
+                }
             }
             return false;
         }
@@ -161,9 +218,9 @@ static bool try_satisfy(ntsync_region *r, const uint32_t *handles, uint32_t coun
     return true;
 }
 
-/* Validate handles and snapshot event pulse sequences. Lock-free. */
+/* Validate handles exist and are waitable. Lock-free. */
 static bool fast_validate(ntsync_region *r, const uint32_t *handles, uint32_t count,
-                          uint64_t *entry_seqs, uint32_t alert)
+                          uint32_t alert)
 {
     for (uint32_t i = 0; i < count; i++) {
         ntsync_slot *slot = ntsync_slot_by_handle(r, handles[i]);
@@ -174,7 +231,6 @@ static bool fast_validate(ntsync_region *r, const uint32_t *handles, uint32_t co
             slot->obj_type != TYPE_EVENT) {
             return false;
         }
-        entry_seqs[i] = slot->obj_type == TYPE_EVENT ? ld64(&slot->d) : 0;
     }
     if (alert != 0) {
         ntsync_slot *slot = ntsync_slot_by_handle(r, alert);
@@ -287,17 +343,21 @@ static ntsync_wait_result wait_common(const uint32_t *handles, uint32_t count, u
                                       uint32_t alert, bool all)
 {
     ntsync_wait_result out = { NTSYNC_WAIT_INVALID, 0, false };
-    uint64_t entry_seqs[NTSYNC_MAX_WAIT_COUNT];
     node_set nodes = { .len = 0 };
 
-    if (owner == 0 || count == 0 || count > NTSYNC_MAX_WAIT_COUNT) {
+    if (owner == 0 || count > NTSYNC_MAX_WAIT_COUNT) {
         return out;
     }
-    /* Reject duplicate handles, like the kernel, without allocating. */
-    for (uint32_t i = 0; i < count; i++) {
-        for (uint32_t j = 0; j < i; j++) {
-            if (handles[j] == handles[i]) {
-                return out;
+    /* Only wait-all rejects duplicates, like the kernel's setup_wait: a
+     * wait-any list may repeat an object and simply takes the lowest
+     * matching index, which the ordered scan below does anyway. NT
+     * WaitForMultipleObjects passes repeats through. */
+    if (all) {
+        for (uint32_t i = 0; i < count; i++) {
+            for (uint32_t j = 0; j < i; j++) {
+                if (handles[j] == handles[i]) {
+                    return out;
+                }
             }
         }
     }
@@ -307,6 +367,30 @@ static ntsync_wait_result wait_common(const uint32_t *handles, uint32_t count, u
         return out;
     }
     ntsync_stat_bump(0); /* wait_calls */
+
+    if (count == 0) {
+        /* Kernel: wait-all on an empty set is trivially satisfied; wait-any
+         * sleeps to its timeout (alert is the normal path below and keeps
+         * its own node). An infinite timeout with nothing to wait for would
+         * be a permanent park nobody can wake, including the stuck-wait
+         * dumper; Wine ntdll never builds such a wait (NtWaitForMultiple
+         * Objects requires count >= 1), so it is bounded to a timeout
+         * instead of faithfully hanging. */
+        if (all) {
+            out.kind = NTSYNC_WAIT_SIGNALED;
+            out.index = 0;
+            out.owner_dead = false;
+            return out;
+        }
+        if (alert == 0) {
+            if (has_timeout && timeout_ns > 0) {
+                uint32_t park = 0;
+                futex_wait_seq(&park, 0, timeout_ns);
+            }
+            out.kind = NTSYNC_WAIT_TIMEOUT;
+            return out;
+        }
+    }
 
     deadline dl;
     dl.set = has_timeout;
@@ -320,7 +404,15 @@ static ntsync_wait_result wait_common(const uint32_t *handles, uint32_t count, u
     uint32_t n_nodes = count + (alert != 0 ? 1u : 0u);
 
     /* ---- Fast path: no lock, no syscall when already signaled. ---- */
-    if (fast_validate(r, handles, count, entry_seqs, alert)) {
+    if (fast_validate(r, handles, count, alert)) {
+        /* Kernel order: the objects are tried first and the alert loses a
+         * simultaneous race. Reporting an APC when the waited-for object was
+         * actually ready reorders completion against delivery for every
+         * caller that shares an alertable wait with real work. */
+        if (try_satisfy(r, handles, count, owner, all, false, NULL, &out)) {
+            ntsync_stat_bump(1); /* wait_fast_ok */
+            return out;
+        }
         if (alert != 0) {
             ntsync_slot *as = ntsync_slot_by_handle(r, alert);
             if ((uint32_t)ld64(&as->w0) != 0) {
@@ -329,10 +421,6 @@ static ntsync_wait_result wait_common(const uint32_t *handles, uint32_t count, u
                 out.owner_dead = false;
                 return out;
             }
-        }
-        if (try_satisfy(r, handles, count, owner, entry_seqs, all, &out)) {
-            ntsync_stat_bump(1); /* wait_fast_ok */
-            return out;
         }
         if (has_timeout && timeout_ns <= 0) {
             out.kind = NTSYNC_WAIT_TIMEOUT;
@@ -373,13 +461,6 @@ static ntsync_wait_result wait_common(const uint32_t *handles, uint32_t count, u
                 valid = false;
                 break;
             }
-            /* Refresh the pulse sequence on the first pass only: after
-             * that the snapshot must stay fixed, or a pulse that lands
-             * while we are registered would be re-armed into the future
-             * instead of satisfying the wait. */
-            if (nodes.len == 0 && slot->obj_type == TYPE_EVENT) {
-                entry_seqs[i] = ld64(&slot->d);
-            }
         }
         if (valid && alert != 0) {
             ntsync_slot *as = ntsync_slot_by_handle(r, alert);
@@ -390,22 +471,6 @@ static ntsync_wait_result wait_common(const uint32_t *handles, uint32_t count, u
             ntsync_lock_release(r);
             out.kind = NTSYNC_WAIT_INVALID;
             return out;
-        }
-
-        /* Alertable wait: the alert event wins immediately if signaled.
-         * It is only tested, never acquired - wineserver resets it when
-         * the APC queue empties. This is the kernel's
-         * ntsync_wait_args.alert contract: success with index == count. */
-        if (alert != 0) {
-            ntsync_slot *as = ntsync_slot_by_handle(r, alert);
-            if ((uint32_t)ld64(&as->w0) != 0) {
-                nodes_cleanup(r, &nodes);
-                ntsync_lock_release(r);
-                out.kind = NTSYNC_WAIT_SIGNALED;
-                out.index = count;
-                out.owner_dead = false;
-                return out;
-            }
         }
 
         /* Allocate nodes on first block, then (re)register one per object
@@ -446,10 +511,27 @@ static ntsync_wait_result wait_common(const uint32_t *handles, uint32_t count, u
         /* Make the registration globally visible before checking state. */
         fence_seqcst();
 
-        if (try_satisfy(r, handles, count, owner, entry_seqs, all, &out)) {
+        if (try_satisfy(r, handles, count, owner, all, true, nodes.idx, &out)) {
             nodes_cleanup(r, &nodes);
             ntsync_lock_release(r);
             return out;
+        }
+
+        /* Alertable wait: the alert event wins if signaled, after the
+         * objects (kernel order). It is only tested, never acquired -
+         * wineserver resets it when the APC queue empties. This is the
+         * kernel's ntsync_wait_args.alert contract: success with
+         * index == count. */
+        if (alert != 0) {
+            ntsync_slot *as = ntsync_slot_by_handle(r, alert);
+            if ((uint32_t)ld64(&as->w0) != 0) {
+                nodes_cleanup(r, &nodes);
+                ntsync_lock_release(r);
+                out.kind = NTSYNC_WAIT_SIGNALED;
+                out.index = count;
+                out.owner_dead = false;
+                return out;
+            }
         }
 
         int64_t left = remaining_ns(&dl);
@@ -475,6 +557,46 @@ static ntsync_wait_result wait_common(const uint32_t *handles, uint32_t count, u
         if (spin > 0) {
             bool neutral = false;
             for (uint32_t it = 0; it < spin; it++) {
+                /* Read-only peek first: a failed try_satisfy still CASes
+                 * the object words, and N spinners CASing one word turn
+                 * the cache line into a ping-pong that slows down the very
+                 * owner they are waiting for. Only attempt the real
+                 * acquire when the load-only check says it could succeed:
+                 * any object for WAIT_ANY, all of them for WAIT_ALL. */
+                bool peek;
+                if (all) {
+                    peek = true;
+                    for (uint32_t i = 0; i < count; i++) {
+                        if (!ntsync_is_locked(ntsync_slot_at(r, handles[i] & INDEX_MASK),
+                                              owner)) {
+                            peek = false;
+                            break;
+                        }
+                    }
+                } else {
+                    peek = false;
+                    for (uint32_t i = 0; i < count; i++) {
+                        if (ntsync_is_locked(ntsync_slot_at(r, handles[i] & INDEX_MASK),
+                                             owner)) {
+                            peek = true;
+                            break;
+                        }
+                    }
+                }
+                if (peek) {
+                    if (try_satisfy(r, handles, count, owner, all, false, nodes.idx, &out)) {
+                        ntsync_stat_bump(13); /* spin_wins */
+                        spin_credit_reward();
+                        if (ntsync_lock_acquire(r) == 0) {
+                            nodes_cleanup(r, &nodes);
+                            ntsync_lock_release(r);
+                        }
+                        return out;
+                    }
+                }
+
+                /* Objects were checked first; the alert only wins a spin if
+                 * nothing else became ready (kernel priority). */
                 if (alert != 0) {
                     ntsync_slot *as = ntsync_slot_by_handle(r, alert);
                     if (as != NULL && (uint32_t)ld64(&as->w0) != 0) {
@@ -487,44 +609,6 @@ static ntsync_wait_result wait_common(const uint32_t *handles, uint32_t count, u
                         out.kind = NTSYNC_WAIT_SIGNALED;
                         out.index = count;
                         out.owner_dead = false;
-                        return out;
-                    }
-                }
-
-                /* Read-only peek first: a failed try_satisfy still CASes
-                 * the object words, and N spinners CASing one word turn
-                 * the cache line into a ping-pong that slows down the very
-                 * owner they are waiting for. Only attempt the real
-                 * acquire when the load-only check says it could succeed:
-                 * any object for WAIT_ANY, all of them for WAIT_ALL. */
-                bool peek;
-                if (all) {
-                    peek = true;
-                    for (uint32_t i = 0; i < count; i++) {
-                        if (!ntsync_is_locked(ntsync_slot_at(r, handles[i] & INDEX_MASK),
-                                              owner, entry_seqs[i])) {
-                            peek = false;
-                            break;
-                        }
-                    }
-                } else {
-                    peek = false;
-                    for (uint32_t i = 0; i < count; i++) {
-                        if (ntsync_is_locked(ntsync_slot_at(r, handles[i] & INDEX_MASK),
-                                             owner, entry_seqs[i])) {
-                            peek = true;
-                            break;
-                        }
-                    }
-                }
-                if (peek) {
-                    if (try_satisfy(r, handles, count, owner, entry_seqs, all, &out)) {
-                        ntsync_stat_bump(13); /* spin_wins */
-                        spin_credit_reward();
-                        if (ntsync_lock_acquire(r) == 0) {
-                            nodes_cleanup(r, &nodes);
-                            ntsync_lock_release(r);
-                        }
                         return out;
                     }
                 }
@@ -655,4 +739,338 @@ ntsync_wait_result ntsync_engine_wait_all(const uint32_t *handles, uint32_t coun
                                           bool realtime, uint32_t alert)
 {
     return wait_common(handles, count, owner, has_timeout, timeout_ns, realtime, alert, true);
+}
+
+/*
+ * Non-blocking attempt against current state, for the poll-then-acquire
+ * consumer (a wineserver select loop): validate, then commit atomically
+ * with rollback exactly as the fast path does. Pulses are deliberately not
+ * visible here - a pulse belongs to the waiters that were registered when
+ * it landed, which is the kernel rule, and seeing one is the armed-wait
+ * API's job.
+ */
+ntsync_wait_result ntsync_engine_try(const uint32_t *handles, uint32_t count, uint32_t owner,
+                                     bool all)
+{
+    ntsync_wait_result out = { NTSYNC_WAIT_INVALID, 0, false };
+
+    if (owner == 0 || count > NTSYNC_MAX_WAIT_COUNT) {
+        return out;
+    }
+    if (count == 0) {
+        out.kind = all ? NTSYNC_WAIT_SIGNALED : NTSYNC_WAIT_TIMEOUT;
+        out.index = 0;
+        return out;
+    }
+    if (all) {
+        for (uint32_t i = 0; i < count; i++) {
+            for (uint32_t j = 0; j < i; j++) {
+                if (handles[j] == handles[i]) {
+                    return out;
+                }
+            }
+        }
+    }
+
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return out;
+    }
+    if (!fast_validate(r, handles, count, 0)) {
+        return out;
+    }
+
+    if (try_satisfy(r, handles, count, owner, all, false, NULL, &out)) {
+        return out;
+    }
+    out.kind = NTSYNC_WAIT_TIMEOUT;
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Armed waits                                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A wineserver select loop cannot block in ntsync_engine_wait, but it still
+ * needs kernel-faithful delivery: waiters that are queued when an edge
+ * lands must see it, including pulses, which leave no observable state
+ * behind. The answer is the kernel's own: stay registered. ntsync_arm
+ * allocates the same waiter nodes a blocking wait uses and leaves them on
+ * the objects' lists; the consumer polls doorbell fds in its select() and,
+ * when one fires, calls ntsync_armed_probe, which re-evaluates state and
+ * node deliveries under the region lock. A probe that finds nothing (lost
+ * a race, spurious token) re-registers and keeps waiting; success or
+ * ntsync_disarm retire the nodes.
+ *
+ * The registry is process-local (a token means nothing to another process,
+ * exactly like a fd number), bounded, and mutex-protected; the region lock
+ * is only taken for the node operations themselves.
+ */
+
+#define ARMED_MAX 512u
+
+typedef struct armed_entry {
+    uint32_t handles[NTSYNC_MAX_WAIT_COUNT + 1]; /* + alert */
+    uint32_t nodes[NTSYNC_MAX_WAIT_COUNT + 1];
+    uint32_t count;
+    uint32_t alert;
+    uint32_t owner;
+    bool all;
+    bool used;
+    uint32_t gen; /* token identity; survives slot reuse */
+} armed_entry;
+
+static armed_entry g_armed[ARMED_MAX];
+static pthread_mutex_t g_armed_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int32_t arm_impl(uint32_t count, const uint32_t *objs, bool all, uint32_t owner,
+                        uint32_t alert, uint32_t *out_token);
+
+NTSYNC_API int32_t ntsync_arm(uint32_t count, const uint32_t *objs, uint32_t all,
+                              uint32_t owner, uint32_t alert, uint32_t *out_token)
+{
+    return arm_impl(count, objs, all != 0, owner, alert, out_token);
+}
+
+static int32_t arm_impl(uint32_t count, const uint32_t *objs, bool all, uint32_t owner,
+                        uint32_t alert, uint32_t *out_token)
+{
+    if (objs == NULL && count > 0) {
+        return -EFAULT;
+    }
+    if (out_token == NULL || owner == 0 || count > NTSYNC_MAX_WAIT_COUNT ||
+        (count == 0 && alert == 0)) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    if (all) {
+        for (uint32_t i = 0; i < count; i++) {
+            for (uint32_t j = 0; j < i; j++) {
+                if (objs[j] == objs[i]) {
+                    return -EINVAL;
+                }
+            }
+        }
+    }
+
+    uint32_t slot_idx = ARMED_MAX;
+    pthread_mutex_lock(&g_armed_mutex);
+    for (uint32_t i = 0; i < ARMED_MAX; i++) {
+        if (!g_armed[i].used) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx == ARMED_MAX) {
+        pthread_mutex_unlock(&g_armed_mutex);
+        return -ENOSPC;
+    }
+    armed_entry *a = &g_armed[slot_idx];
+    a->used = true; /* claim before dropping the local lock */
+    pthread_mutex_unlock(&g_armed_mutex);
+
+    a->count = count;
+    a->all = all;
+    a->owner = owner;
+    a->alert = alert;
+    for (uint32_t i = 0; i < count; i++) {
+        a->handles[i] = objs[i];
+        a->nodes[i] = NIL;
+    }
+    a->nodes[count] = NIL;
+
+    uint32_t n_nodes = count + (alert != 0 ? 1u : 0u);
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        a->used = false;
+        return -err;
+    }
+    if (!fast_validate(r, a->handles, count, alert)) {
+        ntsync_lock_release(r);
+        a->used = false;
+        return -EINVAL;
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < n_nodes; i++) {
+        uint32_t idx = ntsync_node_alloc(r);
+        if (idx == NIL) {
+            ok = false;
+            break;
+        }
+        a->nodes[i] = idx;
+    }
+    if (ok) {
+        uint32_t head = a->nodes[0];
+        for (uint32_t i = 0; i < count; i++) {
+            ntsync_node_register(r, a->nodes[i], a->handles[i] & INDEX_MASK, head);
+        }
+        if (alert != 0) {
+            ntsync_node_register(r, a->nodes[count], alert & INDEX_MASK, head);
+        }
+    }
+    ntsync_lock_release(r);
+
+    if (!ok) {
+        /* Detach whatever slipped through, hand the pool back. (Allocation
+         * and registration are in the same locked pass, so nothing is on a
+         * list, but cleanup is written to not depend on that.) */
+        if (ntsync_lock_acquire(r) == 0) {
+            for (uint32_t i = 0; i < n_nodes; i++) {
+                if (a->nodes[i] != NIL) {
+                    ntsync_node_detach(r, a->nodes[i]);
+                    ntsync_node_free(r, a->nodes[i]);
+                    a->nodes[i] = NIL;
+                }
+            }
+            ntsync_lock_release(r);
+        }
+        a->used = false;
+        return -ENOMEM; /* waiter pool exhausted */
+    }
+
+    a->gen++;
+    *out_token = ((a->gen & 0xFFFFF) << 10) | slot_idx;
+    return 0;
+}
+
+/* 0 = satisfied (index/owner_dead filled, nodes retired); -EAGAIN = still
+ * armed, nothing ready; -EINVAL = bad token or an object vanished (the arm
+ * is retired either way). */
+NTSYNC_API int32_t ntsync_armed_probe(uint32_t token, uint32_t *index, uint32_t *owner_dead)
+{
+    uint32_t slot_idx = token & 0x3FFu;
+    uint32_t gen = token >> 10;
+    if (slot_idx >= ARMED_MAX || gen == 0) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+
+    pthread_mutex_lock(&g_armed_mutex);
+    armed_entry *a = &g_armed[slot_idx];
+    if (!a->used || a->gen != gen) {
+        pthread_mutex_unlock(&g_armed_mutex);
+        return -EINVAL;
+    }
+    pthread_mutex_unlock(&g_armed_mutex);
+
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+
+    /* Objects may have been closed since the arm. A vanished object means
+     * the wait can never be satisfied; retire and report, like a blocking
+     * wait would. */
+    if (!fast_validate(r, a->handles, a->count, a->alert)) {
+        uint32_t n_nodes = a->count + (a->alert != 0 ? 1u : 0u);
+        for (uint32_t i = 0; i < n_nodes; i++) {
+            if (a->nodes[i] == NIL) {
+                continue;
+            }
+            ntsync_node_detach(r, a->nodes[i]);
+            ntsync_node_free(r, a->nodes[i]);
+            a->nodes[i] = NIL;
+        }
+        ntsync_lock_release(r);
+        a->used = false;
+        return -EINVAL;
+    }
+
+    ntsync_wait_result res = { NTSYNC_WAIT_INVALID, 0, false };
+    if (try_satisfy(r, a->handles, a->count, a->owner, a->all, true, a->nodes, &res)) {
+        goto done;
+    }
+    if (a->alert != 0) {
+        ntsync_slot *as = ntsync_slot_by_handle(r, a->alert);
+        if (as != NULL && (uint32_t)ld64(&as->w0) != 0) {
+            res.kind = NTSYNC_WAIT_SIGNALED;
+            res.index = a->count;
+            res.owner_dead = false;
+            goto done;
+        }
+    }
+
+    /* Nothing this instant: make sure every node is back on its list (a
+     * wake detaches), then stay armed. A pulse mark on a detached node
+     * survives re-registration untouched: it is this arm's delivery. */
+    {
+        uint32_t head = a->nodes[0];
+        for (uint32_t i = 0; i < a->count; i++) {
+            ntsync_node *node = ntsync_node_at(r, a->nodes[i]);
+            if (node->registered == 0) {
+                ntsync_node_register(r, a->nodes[i], a->handles[i] & INDEX_MASK, head);
+            }
+        }
+        if (a->alert != 0) {
+            ntsync_node *an = ntsync_node_at(r, a->nodes[a->count]);
+            if (an->registered == 0) {
+                ntsync_node_register(r, a->nodes[a->count], a->alert & INDEX_MASK, head);
+            }
+        }
+    }
+    ntsync_lock_release(r);
+    return -EAGAIN;
+
+done:
+    {
+        uint32_t n_nodes = a->count + (a->alert != 0 ? 1u : 0u);
+        for (uint32_t i = 0; i < n_nodes; i++) {
+            ntsync_node_detach(r, a->nodes[i]);
+            ntsync_node_free(r, a->nodes[i]);
+            a->nodes[i] = NIL;
+        }
+    }
+    ntsync_lock_release(r);
+    a->used = false;
+    *index = res.index;
+    if (owner_dead != NULL) {
+        *owner_dead = res.owner_dead ? 1 : 0;
+    }
+    return res.owner_dead ? -EOWNERDEAD : 0;
+}
+
+NTSYNC_API int32_t ntsync_disarm(uint32_t token)
+{
+    uint32_t slot_idx = token & 0x3FFu;
+    uint32_t gen = token >> 10;
+    if (slot_idx >= ARMED_MAX || gen == 0) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+
+    pthread_mutex_lock(&g_armed_mutex);
+    armed_entry *a = &g_armed[slot_idx];
+    if (!a->used || a->gen != gen) {
+        pthread_mutex_unlock(&g_armed_mutex);
+        return -EINVAL;
+    }
+    pthread_mutex_unlock(&g_armed_mutex);
+
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        a->used = false;
+        return -err;
+    }
+    uint32_t n_nodes = a->count + (a->alert != 0 ? 1u : 0u);
+    for (uint32_t i = 0; i < n_nodes; i++) {
+        if (a->nodes[i] == NIL) {
+            continue;
+        }
+        ntsync_node_detach(r, a->nodes[i]);
+        ntsync_node_free(r, a->nodes[i]);
+        a->nodes[i] = NIL;
+    }
+    ntsync_lock_release(r);
+    a->used = false;
+    return 0;
 }

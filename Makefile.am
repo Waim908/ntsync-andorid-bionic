@@ -23,6 +23,7 @@ libntsync_android_la_SOURCES = \
 	src/wait.c \
 	src/sweep.c \
 	src/diag.c \
+	src/fdtable.c \
 	src/api.c \
 	src/ntsync_internal.h \
 	include/ntsync_user.h

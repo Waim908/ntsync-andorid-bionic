@@ -212,12 +212,30 @@ handle 就是普通整数，进程间怎么传都行（共享内存、环境变�
 不需要传 fd。handle 0 永远不会被分配（槽 0 保留），因为它是
 `ntsync_wait_args.alert` 里「无 alert」的哨兵值。
 
+### 门铃 fd 与武装等待（给 wineserver 这类 poll 循环）
+
+对象身份是 u32 handle，不是 fd，所以单线程的 select()/poll() 消费者（wineserver）
+没法直接睡在对象上。库为每个对象提供一个进程内的门铃 eventfd：
+
+- `ntsync_obj_fd(handle, &fd)`：取得本进程的门铃（首次调用创建）；对象变为可满足
+  的每一次边沿都会写入一个 token（单调计数，读干由消费者负责）。
+  `ntsync_bind_fd(fd, handle)`：接收经 `SCM_RIGHTS` 中继来的门铃；
+  `ntsync_unbind_fd(handle)`：放掉一个引用，归零即关。
+- 消费者协议：poll 门铃 → drain → `ntsync_try_wait`（0 超时的原子获取）或直接
+  `ntsync_armed_probe`。`ntsync_arm` 把等待节点长期挂在对象上（等价内核的
+  wait_queue_entry），脉冲这类不留状态的交付也能送达；`ntsync_disarm` 退订。
+- 门铃是提示不是真相：token 与对象状态允许短暂不一致（多余的 token 无害），
+  获取永远走 try_wait/arm 的原子路径。
+- 区域脑裂防护：`ntsync_region_nonce(&n)` 返回本区域的随机身份；跨进程传 handle
+  时把 nonce 一起传，对不上就拒绝使用，别猜。
+
 ### 区域布局版本
 
-共享内存文件名带 `.vN` 布局版本后缀（`ntsync_userspace.v1.shm`），布局不同的构建
+共享内存文件名带 `.vN` 布局版本后缀（`ntsync_userspace.v2.shm`），布局不同的构建
 永远不会打开同一个区域。残留的过期文件会被 unlink 后重建，绝不原地 truncate 或
 清零——那会让还映射着旧文件的进程 SIGBUS 或读到脏数据（旧映射者保留自己的幽灵
-inode，不受影响）。
+inode，不受影响）。v2 起区域头带随机 nonce，等待节点带脉冲交付标记，等待节点池
+扩到 16384（武装等待会长期占用节点）。
 
 ### 语义细节（与内核一致）
 
@@ -227,14 +245,23 @@ inode，不受影响）。
   把互斥量标记为遗弃（调用者不是所有者时返回 `-EPERM`）。取到被遗弃的互斥量会
   成功，等待/读取调用返回 `-EOWNERDEAD`。
 - 自动重置事件被一个等待者消费；手动重置事件保持有信号直到
-  `ntsync_event_reset`；`ntsync_event_pulse` 唤醒当前所有等待者，然后让事件回到
-  无信号。`ntsync_event_set` / `_reset` / `_pulse` 把之前的信号状态写进 `*prev`
+  `ntsync_event_reset`；`ntsync_event_pulse` 与内核一致：自动重置事件把脉冲交付给
+  恰好一个已排队的等待者，手动重置事件唤醒全部排队等待者，之后事件回到无信号，
+  任何后来者都看不到脉冲发生过（交付记在等待者自己的节点上）。
+  `ntsync_event_set` / `_reset` / `_pulse` 把之前的信号状态写进 `*prev`
   （非 NULL 时），与内核 ioctl 一致。
 - 可警报等待遵循内核契约：`alert` 非 0 时它指定一个事件对象，该事件有信号就中止
-  等待，等待返回成功且 `index == count`。
+  等待，等待返回成功且 `index == count`。对象与 alert 同时就绪时对象优先
+  （内核的判定顺序）。
 - `timeout == UINT64_MAX` 表示无限等待；否则是 `CLOCK_MONOTONIC` 上的绝对纳秒
   截止时间（带 `NTSYNC_WAIT_REALTIME` 时用 `CLOCK_REALTIME`）。
-- 单次等待最多 64 个对象（`NTSYNC_MAX_WAIT_COUNT`）。
+- 单次等待最多 64 个对象（`NTSYNC_MAX_WAIT_COUNT`）。`wait_any` 允许重复句柄
+  （取最小命中下标），`wait_all` 拒绝重复（`-EINVAL`），与内核一致；
+  `count == 0`：wait-any 睡到超时，wait-all 立即成功。
+- 等待参数校验与内核对齐：`pad != 0`、未知 `flags` 位、`owner == 0`（哪怕集合里
+  没有互斥量）都返回 `-EINVAL`。
+- 持区域锁期间默认屏蔽 SIGUSR1（Wine 用它挂起线程，挂起在临界区里会把整个区域
+  卡死）；不需要这层保护的宿主进程可以用 `NTSYNC_NO_SIGUSR1_BLOCK=1` 关掉。
 
 ### 与内核的差异
 
@@ -289,17 +316,26 @@ adb shell /data/local/tmp/test_stress /data/local/tmp/ntsync-stress.shm all
 两个都必须串行跑：若干测试会 fork，而 fork 落在另一个线程持着区域锁的时候，会让
 子进程拿到一把「所有者不存在于其中」的锁。
 
-## 接入 Proton
+## 接入 Proton / Wine
 
 本库只构建动态库。Wine 把 `libntsync_android.so` 链接进 ntdll 的 unix 侧（或者
 `dlopen` 它），然后把 `dlls/ntdll/unix/sync.c` 里的 ntsync 调用改到 `ntsync_*`
-函数上，不再走 `ioctl(fd, NTSYNC_IOC_*, ...)`。fd 表换成 u32 handle；Wine 经
-wineserver 传对象 fd（`SCM_RIGHTS`）的地方改成传整数 handle——所有打开同一个区域
-路径的进程看到的是同一批对象。进程退出后调用 `ntsync_sweep_dead()` 回收它的对象。
+函数上，不再走 `ioctl(fd, NTSYNC_IOC_*, ...)`。所有打开同一个区域路径的进程看到的
+是同一批对象；进程退出后由服务器/启动器调用 `ntsync_sweep_dead()` 兜底回收。
 
-`include/ntsync_user.h` 里定义了 `NTSYNC_ANDROID_USED_BY_SERVER`，是 wineserver
-放在 `init_first_thread` 回包 `inproc_device` 字段里的哨兵值，用来告诉客户端走
-用户态 ntsync，并在 `fsync_shm_idx` 里传 handle 而不是传 fd。
+推荐的接线形状（与 esync 后端同构，避免状态两存）：
+
+- 对象由 wineserver 拥有：NT 句柄引用计数就是对象生命周期，最后一个句柄关闭时
+  server 析构里调 `ntsync_close(handle)`。客户端 NtClose 只清自己的缓存，不碰
+  共享槽，引用计数问题因此不存在。
+- 客户端拿身份：create/open/get 请求的回包里带 u32 handle（`fsync_shm_idx` 字段）
+  和区域 nonce（`NTSYNC_ANDROID_USED_BY_SERVER` 是 server 放在
+  `init_first_thread` 回包 `inproc_device` 里的哨兵值，告诉客户端走用户态
+  ntsync）。客户端把 handle 缓存进句柄表，所有操作直达库。
+- wineserver 自己的等待循环不阻塞：对它需要观察的对象 `ntsync_obj_fd()` 拿门铃、
+  为排队条目 `ntsync_arm()`，select 唤醒后 `ntsync_armed_probe()` 收割；server→
+  client 方向的信号由库内部门铃广播，client→server 方向靠门铃 + try_wait，
+  两边看到的是同一份状态，不需要镜像。
 
 ## 许可
 

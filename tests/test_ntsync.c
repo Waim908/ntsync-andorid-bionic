@@ -16,11 +16,13 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -376,17 +378,477 @@ static void test_invalid_handles(void)
     uint32_t bogus = 0xDEADBEEFu;
     CHECK_EQ(wait_one(bogus, 1, 0), -EINVAL);
 
-    /* Duplicate handles are rejected like the kernel does. */
-    uint32_t h = make_event(true, false);
+    /* The kernel rejects duplicates only for wait-all. wait-any keeps the
+     * first matching index, which is exactly what NT apps pass through. */
+    uint32_t h = make_event(true, true);
     uint32_t dup[2] = { h, h };
-    CHECK_EQ(wait_n(dup, 2, 1, false, 0, 0, NULL), -EINVAL);
+    uint32_t idx = 99;
+    CHECK_EQ(wait_n(dup, 2, 1, false, 0, 0, &idx), 0);
+    CHECK_EQ(idx, 0);
+    CHECK_EQ(wait_n(dup, 2, 1, true, 0, 0, NULL), -EINVAL);
 
-    /* owner == 0 is invalid. */
+    /* owner == 0 is invalid, even with no mutex in the set. */
     CHECK_EQ(wait_one(h, 0, 0), -EINVAL);
+
+    /* pad and unknown flag bits are rejected, like setup_wait. */
+    struct ntsync_wait_args args;
+    memset(&args, 0, sizeof(args));
+    args.timeout = UINT64_MAX;
+    args.objs = (uint64_t)(uintptr_t)&h;
+    args.count = 1;
+    args.owner = 1;
+    args.pad = 1;
+    CHECK_EQ(ntsync_wait_any(&args), -EINVAL);
+    args.pad = 0;
+    args.flags = 0x80;
+    CHECK_EQ(ntsync_wait_any(&args), -EINVAL);
+
+    /* count == 0: wait-any times out (nothing can satisfy it), wait-all is
+     * trivially satisfied, like the kernel. */
+    args.flags = 0;
+    args.count = 0;
+    args.objs = 0;
+    args.timeout = deadline_ns(1000000); /* 1 ms */
+    CHECK_EQ(ntsync_wait_any(&args), -ETIMEDOUT);
+    CHECK_EQ(ntsync_wait_all(&args), 0);
+    CHECK_EQ(args.index, 0);
 
     /* Closing an object fails the waits of other processes. */
     CHECK_EQ(ntsync_close(h), 0);
     CHECK_EQ(wait_one(h, 1, 0), -EINVAL);
+}
+
+static void test_alert_priority_objects_first(void)
+{
+    g_test = "alert_priority_objects_first";
+
+    /* Kernel contract: objects are evaluated before the alert, so a wait
+     * where both became ready reports the object, not WAIT_IO_COMPLETION. */
+    uint32_t sem = make_sem(1, 2);
+    uint32_t alert = make_event(true, true);
+    uint32_t handles[1] = { sem };
+
+    uint32_t index = 99;
+    CHECK_EQ(wait_n(handles, 1, 1, false, 1000000000LL, alert, &index), 0);
+    CHECK_EQ(index, 0); /* the semaphore, not the alert */
+
+    /* Both still ready? consume the token by hand, then the alert is the
+     * only answer and index == count is the contract. */
+    struct ntsync_sem_args sa = { .count = 0, .max = 2 };
+    index = 99;
+    CHECK_EQ(ntsync_sem_read(sem, &sa), 0);
+    CHECK_EQ(sa.count, 0);
+    CHECK_EQ(wait_n(handles, 1, 1, false, 1000000000LL, alert, &index), 0);
+    CHECK_EQ(index, 1); /* index == count: alert path */
+
+    CHECK_EQ(ntsync_close(sem), 0);
+    CHECK_EQ(ntsync_close(alert), 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Doorbell fd + non-blocking try (the wineserver poll consumer)        */
+/* ------------------------------------------------------------------ */
+
+static void test_doorbell_fd(void)
+{
+    g_test = "doorbell_fd";
+
+    uint32_t ev = make_event(false, false);
+    int fd = -1;
+    CHECK_EQ(ntsync_obj_fd(ev, &fd), 0);
+    CHECK(fd >= 0);
+
+    /* Same handle: same number, one shared reference each. */
+    int again = -1;
+    CHECK_EQ(ntsync_obj_fd(ev, &again), 0);
+    CHECK_EQ(again, fd);
+
+    struct pollfd pf = { .fd = fd, .events = POLLIN };
+    CHECK_EQ(poll(&pf, 1, 0), 0); /* unsignaled: nothing armed */
+
+    uint32_t prev = 0;
+    CHECK_EQ(ntsync_event_set(ev, &prev), 0);
+    CHECK_EQ(poll(&pf, 1, 100), 1); /* the set edge armed it */
+    CHECK(pf.revents & POLLIN);
+
+    /* Consumer protocol: drain, re-check, acquire. Draining the doorbell
+     * while the object is still signaled is normal - the fd is a hint,
+     * try_wait is the authority. */
+    uint64_t tokens = 0;
+    CHECK_EQ(read(fd, &tokens, sizeof(tokens)), (ssize_t)sizeof(tokens));
+    CHECK(tokens >= 1);
+    pf.revents = 0;
+    CHECK_EQ(poll(&pf, 1, 0), 0); /* drained */
+
+    uint32_t idx = 99, dead = 99;
+    CHECK_EQ(ntsync_try_wait(1, &ev, 0, 1, &idx, &dead), 0);
+    CHECK_EQ(idx, 0);
+    /* consumed: now unsignaled, and try_wait says so. */
+    CHECK_EQ(ntsync_try_wait(1, &ev, 0, 1, &idx, &dead), -ETIMEDOUT);
+
+    /* A second set writes a fresh token. */
+    CHECK_EQ(ntsync_event_set(ev, &prev), 0);
+    CHECK_EQ(poll(&pf, 1, 100), 1);
+
+    /* References: the first unbind keeps the fd alive, the last closes it. */
+    CHECK_EQ(ntsync_unbind_fd(ev), 0); /* refs: 2 -> 1 */
+    CHECK_EQ(poll(&pf, 1, 0), 1); /* still open, still armed */
+    CHECK_EQ(ntsync_unbind_fd(ev), 0); /* refs: 1 -> 0, close */
+    pf.revents = 0;
+    poll(&pf, 1, 0); /* number closed: POLLNVAL one way or the other */
+    CHECK(pf.revents & POLLNVAL);
+
+    CHECK_EQ(ntsync_close(ev), 0);
+}
+
+static void test_doorbell_seed_and_types(void)
+{
+    g_test = "doorbell_seed_and_types";
+
+    /* An object that is already satisfiable at bind time must arrive
+     * armed, or a consumer that binds after the signal never wakes. */
+    uint32_t sem = make_sem(1, 4);
+    int fd = -1;
+    CHECK_EQ(ntsync_obj_fd(sem, &fd), 0);
+    struct pollfd pf = { .fd = fd, .events = POLLIN };
+    CHECK_EQ(poll(&pf, 1, 0), 1);
+
+    uint32_t idx = 99;
+    CHECK_EQ(ntsync_try_wait(1, &sem, 0, 1, &idx, NULL), 0);
+    /* The seed token is still sitting in the fd: draining is the
+     * consumer's job after a poll wake, and a drained-but-ready or
+     * armed-but-empty fd are both allowed. What must never happen is an
+     * edge without a token - exercised by the mutex case below. */
+    CHECK_EQ(poll(&pf, 1, 0), 1);
+    uint64_t tokens;
+    CHECK_EQ(read(fd, &tokens, sizeof(tokens)), (ssize_t)sizeof(tokens));
+
+    /* mutex: locked at creation -> unarmed; unlock -> edge. */
+    uint32_t mu = make_mutex(4242, 1);
+    int mfd = -1;
+    CHECK_EQ(ntsync_obj_fd(mu, &mfd), 0);
+    pf.fd = mfd;
+    CHECK_EQ(poll(&pf, 1, 0), 0);
+    struct ntsync_mutex_args ma = { .owner = 4242, .count = 1 };
+    CHECK_EQ(ntsync_mutex_unlock(mu, &ma), 0);
+    CHECK_EQ(poll(&pf, 1, 100), 1);
+
+    /* seq semantics: events carry a pulse sequence, others 0. */
+    uint64_t seq = 12345;
+    CHECK_EQ(ntsync_obj_seq(mu, &seq), 0);
+    CHECK_EQ(seq, 0);
+    CHECK_EQ(ntsync_obj_seq(sem, &seq), 0);
+    CHECK_EQ(seq, 0);
+    CHECK_EQ(ntsync_obj_seq(sem, NULL), -EFAULT);
+
+    /* Unbind what is still referenced, then destroy. */
+    CHECK_EQ(ntsync_unbind_fd(mu), 0);
+    CHECK_EQ(ntsync_unbind_fd(sem), 0);
+    CHECK_EQ(ntsync_close(mu), 0);
+    CHECK_EQ(ntsync_close(sem), 0);
+}
+
+static void test_armed_pulse_delivery(void)
+{
+    g_test = "armed_pulse_delivery";
+
+    /* Kernel delivery rules for PulseEvent, via armed waits:
+     * auto-reset gives the pulse to exactly one registered waiter;
+     * manual-reset delivers to all of them; nobody who joins later ever
+     * sees it. */
+
+    /* auto: one delivery, two armed waiters */
+    uint32_t auto_ev = make_event(false, false);
+    uint32_t ta = 0, tb = 0, idx = 99;
+    CHECK_EQ(ntsync_arm(1, &auto_ev, 0, 1, 0, &ta), 0);
+    CHECK_EQ(ntsync_arm(1, &auto_ev, 0, 2, 0, &tb), 0);
+    CHECK_EQ(ntsync_armed_probe(ta, &idx, NULL), -EAGAIN);
+
+    uint32_t prev = 0;
+    CHECK_EQ(ntsync_event_pulse(auto_ev, &prev), 0);
+
+    /* Exactly one of the two armed waiters may take the pulse; which one
+     * depends on queue order, so assert the split, not the identity. */
+    int32_t ra = ntsync_armed_probe(ta, &idx, NULL);
+    int32_t rb = ntsync_armed_probe(tb, &idx, NULL);
+    CHECK_EQ((ra == 0) + (rb == 0), 1);
+    CHECK_EQ((ra == -EAGAIN) + (rb == -EAGAIN), 1);
+    if (ra == -EAGAIN) {
+        CHECK_EQ(ntsync_disarm(ta), 0);
+    }
+    if (rb == -EAGAIN) {
+        CHECK_EQ(ntsync_disarm(tb), 0);
+    }
+    CHECK_EQ(ntsync_close(auto_ev), 0);
+
+    /* manual: every armed waiter is delivered */
+    uint32_t man_ev = make_event(true, false);
+    uint32_t tc = 0, td = 0;
+    CHECK_EQ(ntsync_arm(1, &man_ev, 0, 1, 0, &tc), 0);
+    CHECK_EQ(ntsync_arm(1, &man_ev, 0, 2, 0, &td), 0);
+    CHECK_EQ(ntsync_event_pulse(man_ev, &prev), 0);
+    CHECK_EQ(ntsync_armed_probe(tc, &idx, NULL), 0);
+    CHECK_EQ(ntsync_armed_probe(td, &idx, NULL), 0);
+    /* a fresh state-only probe: the pulse left nothing observable */
+    CHECK_EQ(ntsync_try_wait(1, &man_ev, 0, 1, &idx, NULL), -ETIMEDOUT);
+    CHECK_EQ(ntsync_close(man_ev), 0);
+
+    /* armed wait on a semaphore edge, plus plain disarm */
+    uint32_t sem = make_sem(0, 4);
+    uint32_t te = 0;
+    CHECK_EQ(ntsync_arm(1, &sem, 0, 1, 0, &te), 0);
+    CHECK_EQ(ntsync_armed_probe(te, &idx, NULL), -EAGAIN);
+    prev = 1; /* input: tokens to add */
+    CHECK_EQ(ntsync_sem_release(sem, &prev), 0);
+    CHECK_EQ(ntsync_armed_probe(te, &idx, NULL), 0);
+    uint32_t tf = 0;
+    CHECK_EQ(ntsync_arm(1, &sem, 0, 1, 0, &tf), 0);
+    CHECK_EQ(ntsync_disarm(tf), 0);
+    CHECK_EQ(ntsync_armed_probe(tf, &idx, NULL), -EINVAL);
+    CHECK_EQ(ntsync_disarm(tf), -EINVAL);
+    CHECK_EQ(ntsync_close(sem), 0);
+
+    /* armed wait-all + alert */
+    uint32_t s2 = make_sem(0, 2);
+    uint32_t e2 = make_event(true, false);
+    uint32_t alert = make_event(true, false);
+    uint32_t both[2] = { s2, e2 };
+    uint32_t tg = 0;
+    CHECK_EQ(ntsync_arm(2, both, 1, 7, alert, &tg), 0);
+    CHECK_EQ(ntsync_armed_probe(tg, &idx, NULL), -EAGAIN);
+    prev = 1;
+    CHECK_EQ(ntsync_sem_release(s2, &prev), 0);
+    CHECK_EQ(ntsync_armed_probe(tg, &idx, NULL), -EAGAIN); /* e2 missing */
+    CHECK_EQ(ntsync_event_set(e2, &prev), 0);
+    CHECK_EQ(ntsync_armed_probe(tg, &idx, NULL), 0);
+    CHECK_EQ(idx, 0);
+    /* s2 consumed atomically with e2 */
+    struct ntsync_sem_args sa;
+    CHECK_EQ(ntsync_sem_read(s2, &sa), 0);
+    CHECK_EQ(sa.count, 0);
+    /* alert fires through the same arm */
+    uint32_t th = 0;
+    CHECK_EQ(ntsync_arm(2, both, 1, 7, alert, &th), 0);
+    CHECK_EQ(ntsync_event_set(alert, &prev), 0);
+    CHECK_EQ(ntsync_armed_probe(th, &idx, NULL), 0);
+    CHECK_EQ(idx, 2); /* index == count: the alert answered */
+    /* nothing was consumed by the alert path */
+    struct ntsync_event_args ea;
+    CHECK_EQ(ntsync_event_read(e2, &ea), 0);
+    CHECK_EQ(ea.signaled, 1); /* alert answer must not consume objects */
+    CHECK_EQ(ntsync_close(s2), 0);
+    CHECK_EQ(ntsync_close(e2), 0);
+    CHECK_EQ(ntsync_close(alert), 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Relay: exec'd process, SCM_RIGHTS doorbell, bind, acquire           */
+/* ------------------------------------------------------------------ */
+
+static int send_fd_payload(int sock, int fd, uint32_t handle, uint32_t nonce)
+{
+    struct msghdr m;
+    struct iovec iov;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    uint32_t payload[2] = { handle, nonce };
+
+    memset(&m, 0, sizeof(m));
+    memset(cbuf, 0, sizeof(cbuf));
+    iov.iov_base = payload;
+    iov.iov_len = sizeof(payload);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = cbuf;
+    m.msg_controllen = sizeof(cbuf);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof(fd));
+
+    return sendmsg(sock, &m, 0) == (ssize_t)sizeof(payload) ? 0 : -errno;
+}
+
+static int recv_fd_payload(int sock, int *fd, uint32_t *handle, uint32_t *nonce)
+{
+    struct msghdr m;
+    struct iovec iov;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    uint32_t payload[2];
+
+    memset(&m, 0, sizeof(m));
+    iov.iov_base = payload;
+    iov.iov_len = sizeof(payload);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = cbuf;
+    m.msg_controllen = sizeof(cbuf);
+
+    ssize_t n = recvmsg(sock, &m, 0);
+    if (n != (ssize_t)sizeof(payload)) {
+        return n < 0 ? -errno : EIO;
+    }
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    if (c == NULL || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+        c->cmsg_len != CMSG_LEN(sizeof(int))) {
+        return EBADMSG;
+    }
+    *fd = *(int *)CMSG_DATA(c);
+    *handle = payload[0];
+    *nonce = payload[1];
+    return 0;
+}
+
+/* Child mode (see main). Receives (doorbell fd, handle, nonce) on sock,
+ * adopts them exactly like ntdll would after a wineserver relay, and must
+ * observe the parent's SetEvent through the shared doorbell, then acquire
+ * the object itself. Exit code 0 = the whole relay path worked. */
+static int child_relay(int sock)
+{
+    int fd = -1;
+    uint32_t handle = 0, nonce = 0;
+    if (recv_fd_payload(sock, &fd, &handle, &nonce) != 0) {
+        return 2;
+    }
+    uint32_t mine = 0;
+    if (ntsync_region_nonce(&mine) != 0 || mine != nonce) {
+        return 3;
+    }
+    if (ntsync_bind_fd(fd, handle) != 0) {
+        return 4;
+    }
+    if (write(sock, "R", 1) != 1) {
+        return 5;
+    }
+    struct pollfd pf = { .fd = fd, .events = POLLIN };
+    if (poll(&pf, 1, 3000) != 1) {
+        return 6;
+    }
+    struct ntsync_wait_args args;
+    memset(&args, 0, sizeof(args));
+    args.timeout = UINT64_MAX;
+    args.objs = (uint64_t)(uintptr_t)&handle;
+    args.count = 1;
+    args.owner = 1;
+    if (ntsync_wait_any(&args) != 0) {
+        return 7;
+    }
+    return 0;
+}
+
+static const char *g_self_path;      /* exec'd by the relay child */
+static const char *g_region_arg;     /* same path argv the parent got */
+
+static void test_relay_exec_bind(const char *self, const char *region_path)
+{
+    g_test = "relay_exec_bind";
+
+    uint32_t ev = make_event(false, false); /* auto: the child's wait consumes it */
+    int fd = -1;
+    CHECK_EQ(ntsync_obj_fd(ev, &fd), 0);
+    uint32_t nonce = 0;
+    CHECK_EQ(ntsync_region_nonce(&nonce), 0);
+
+    int sv[2];
+    CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        if (sv[0] != 3) {
+            dup2(sv[0], 3);
+        }
+        close(sv[1]);
+        if (region_path != NULL) {
+            execl(self, self, "--relay-child", "3", region_path, (char *)NULL);
+        } else {
+            execl(self, self, "--relay-child", "3", (char *)NULL);
+        }
+        _exit(127);
+    }
+    close(sv[0]);
+
+    CHECK_EQ(send_fd_payload(sv[1], fd, ev, nonce), 0);
+    char ready = 0;
+    CHECK_EQ(recv(sv[1], &ready, 1, 0), 1);
+    CHECK_EQ(ready, 'R');
+
+    uint32_t prev = 0;
+    CHECK_EQ(ntsync_event_set(ev, &prev), 0); /* the child polls for this */
+
+    int status = 0;
+    CHECK_EQ(waitpid(pid, &status, 0), pid);
+    CHECK(WIFEXITED(status));
+    CHECK_EQ(WEXITSTATUS(status), 0);
+
+    /* The child consumed the event through the shared table: the parent's
+     * view must agree. */
+    struct ntsync_event_args ea;
+    CHECK_EQ(ntsync_event_read(ev, &ea), 0);
+    CHECK_EQ(ea.signaled, 0);
+
+    close(sv[1]);
+    CHECK_EQ(ntsync_unbind_fd(ev), 0);
+    CHECK_EQ(ntsync_close(ev), 0);
+}
+
+static void test_relay_exec_bind_shim(void)
+{
+    test_relay_exec_bind(g_self_path, g_region_arg);
+}
+
+/* ------------------------------------------------------------------ */
+/* Rollback announces its edge (F2 regression)                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A blocking waiter cannot demonstrate the F2 hole: the engine registers
+ * before it re-checks, so a rollback that lands mid-flight is caught by the
+ * next round anyway. A doorbell consumer has no such self-healing: if the
+ * rollback does not announce the restored edge, the fd stays silent and a
+ * select()-based wineserver never re-evaluates. This is the shape that
+ * regression test actually pins: one wait-all round takes the only token,
+ * fails on the never-signaled event, and rolls it back - the doorbell must
+ * light up, and the armed probe must then win the restored token.
+ */
+static void test_rollback_wakes_waiter(void)
+{
+    g_test = "rollback_wakes_waiter";
+
+    uint32_t sem = make_sem(1, 1);
+    uint32_t ev = make_event(true, false); /* manual, never signaled */
+
+    int fd = -1;
+    CHECK_EQ(ntsync_obj_fd(sem, &fd), 0);
+    struct pollfd pf = { .fd = fd, .events = POLLIN };
+
+    /* Remove the seed token so the only thing that can arm the fd in this
+     * test is the rollback edge itself. */
+    CHECK_EQ(poll(&pf, 1, 0), 1);
+    uint64_t tokens;
+    CHECK_EQ(read(fd, &tokens, sizeof(tokens)), (ssize_t)sizeof(tokens));
+    CHECK_EQ(poll(&pf, 1, 0), 0);
+
+    uint32_t token = 0, idx = 99;
+    CHECK_EQ(ntsync_arm(1, &sem, 0, 7, 0, &token), 0);
+
+    struct ntsync_wait_args args;
+    uint32_t both[2] = { sem, ev };
+    memset(&args, 0, sizeof(args));
+    args.timeout = 0;
+    args.objs = (uint64_t)(uintptr_t)both;
+    args.count = 2;
+    args.owner = 1;
+    CHECK_EQ(ntsync_wait_all(&args), -ETIMEDOUT);
+
+    /* The rollback restored the token: announced or lost. */
+    CHECK_EQ(poll(&pf, 1, 200), 1);
+    CHECK_EQ(ntsync_armed_probe(token, &idx, NULL), 0);
+    CHECK_EQ(idx, 0);
+
+    CHECK_EQ(ntsync_unbind_fd(sem), 0);
+    CHECK_EQ(ntsync_close(sem), 0);
+    CHECK_EQ(ntsync_close(ev), 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -668,15 +1130,42 @@ static void run(const char *name, void (*fn)(void))
 
 int main(int argc, char **argv)
 {
+    /* Usage: test_ntsync [region-path]
+     *        test_ntsync [region-path] --relay-child <sockfd>
+     * The second form is the fork+exec child of test_relay_exec_bind; the
+     * region path stays argv-wise identical so both processes resolve the
+     * same file through the same rules. */
     const char *path = NULL;
-    if (argc > 1) {
-        path = argv[1];
+    bool relay_child = false;
+    int relay_sock = 3;
+    int skip_next = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (skip_next) {
+            skip_next = 0;
+            continue;
+        }
+        if (strcmp(argv[i], "--relay-child") == 0) {
+            relay_child = true;
+            if (i + 1 < argc) {
+                relay_sock = atoi(argv[i + 1]);
+                skip_next = 1; /* the socket number is not a path */
+            }
+        } else if (path == NULL) {
+            path = argv[i];
+        }
     }
+
     int32_t ret = ntsync_init(path);
     if (ret != 0) {
         fprintf(stderr, "ntsync_init failed: %d\n", ret);
         return 1;
     }
+    if (relay_child) {
+        _exit(child_relay(relay_sock));
+    }
+    g_self_path = "/proc/self/exe";
+    g_region_arg = path;
     printf("region: %s\n", path != NULL ? path : "(default)");
 
     run("semaphore_basic", test_semaphore_basic);
@@ -689,7 +1178,13 @@ int main(int argc, char **argv)
     run("wait_all_semantics", test_wait_all_semantics);
     run("wait_any_index_selection", test_wait_any_index_selection);
     run("alertable_wait", test_alertable_wait);
+    run("alert_priority_objects_first", test_alert_priority_objects_first);
     run("invalid_handles", test_invalid_handles);
+    run("doorbell_fd", test_doorbell_fd);
+    run("doorbell_seed_and_types", test_doorbell_seed_and_types);
+    run("armed_pulse_delivery", test_armed_pulse_delivery);
+    run("relay_exec_bind", test_relay_exec_bind_shim);
+    run("rollback_wakes_waiter", test_rollback_wakes_waiter);
     run("cross_process_semaphore", test_cross_process_semaphore);
     run("many_waiters_targeted_wake", test_many_waiters_targeted_wake);
     run("cross_process_multi_object_wait", test_cross_process_multi_object_wait);

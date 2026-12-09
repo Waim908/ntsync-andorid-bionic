@@ -93,6 +93,14 @@ struct ntsync_wait_args {
  * auto-initialize on first use. */
 NTSYNC_API int32_t ntsync_init(const char *path);
 
+/* Random id of the region this process attached to. A handle names a slot
+ * in one region; two processes on different files (a $TMPDIR mismatch, an
+ * unlink/recreate race) share handle numbers by accident, not by meaning.
+ * Compare nonces when a handle arrives from another process and treat a
+ * mismatch as fatal for that handle (do not use it, do not guess):
+ * silently operating on the wrong slot is worse than a failed wait. */
+NTSYNC_API int32_t ntsync_region_nonce(uint32_t *out);
+
 /* Free all objects whose creator process no longer exists. Userspace has no
  * fd-close-on-death hook, so a launcher/server should call this after a
  * process exits. Returns the number of freed objects or a negative errno. */
@@ -141,6 +149,58 @@ NTSYNC_API int32_t ntsync_event_read(uint32_t handle, struct ntsync_event_args *
  * -EINVAL on bad arguments. */
 NTSYNC_API int32_t ntsync_wait_any(struct ntsync_wait_args *args);
 NTSYNC_API int32_t ntsync_wait_all(struct ntsync_wait_args *args);
+
+/* Doorbell fds: a process-local poll()/select()-able view of one object.
+ *
+ * The kernel driver's object fds are not pollable; this library adds a
+ * doorbell so a single-threaded consumer - wineserver's select loop - can
+ * wake on object transitions. One eventfd per slot per process. Every
+ * edge that makes an object satisfiable writes one token to it; a consumer
+ * polls, drains, then acquires through ntsync_try_wait. Never read, write
+ * or otherwise use these fds outside this protocol - a token belongs to
+ * every bound process, not to the reader.
+ *
+ * ntsync_obj_fd returns this process's doorbell for a handle, creating and
+ * seeding it on first use (one reference per call). ntsync_bind_fd adopts
+ * an fd that arrived from another process over SCM_RIGHTS as the doorbell
+ * for a handle (a redundant number for an already-bound slot is closed
+ * after adoption). ntsync_unbind_fd drops one reference and closes the
+ * stored number at zero. All three are process-local: binding changes
+ * nothing for other processes. */
+NTSYNC_API int32_t ntsync_obj_fd(uint32_t handle, int *out_fd);
+NTSYNC_API int32_t ntsync_bind_fd(int fd, uint32_t handle);
+NTSYNC_API int32_t ntsync_unbind_fd(uint32_t handle);
+
+/* Non-blocking attempt, the acquire half of poll-then-acquire. Behaves
+ * like ntsync_wait_any/wait_all with a zero timeout: 0 (and *index) when
+ * something was taken, -EOWNERDEAD for an abandoned mutex, -ETIMEDOUT
+ * when the set was not satisfiable, -EINVAL on bad arguments. Pulses are
+ * not visible to a state-only probe; a consumer that must observe them
+ * arms below. */
+NTSYNC_API int32_t ntsync_try_wait(uint32_t count, const uint32_t *objs,
+                                   uint32_t all, uint32_t owner, uint32_t *index,
+                                   uint32_t *owner_dead);
+
+/* Armed wait: register and stay registered, like a kernel wait queue
+ * entry. For a poll()/select() loop that must not block but must see every
+ * delivery, pulses included. ntsync_arm queues one waiter node per object
+ * (+ the alert) and returns a process-local token; ntsync_armed_probe
+ * re-evaluates under the region lock - 0 (consumed, *index set, the arm is
+ * retired), -EOWNERDEAD (consumed abandoned mutex), or -EAGAIN (still
+ * armed, nodes re-queued); -EINVAL means the arm is gone (bad token, or a
+ * waited-for object was closed). ntsync_disarm retires an armed wait that
+ * has not been satisfied. Pair every successful arm with a probe-success or
+ * a disarm: armed nodes hold waiter-pool slots. Tokens are process-local,
+ * never crossable between processes. */
+NTSYNC_API int32_t ntsync_arm(uint32_t count, const uint32_t *objs, uint32_t all,
+                              uint32_t owner, uint32_t alert, uint32_t *out_token);
+NTSYNC_API int32_t ntsync_armed_probe(uint32_t token, uint32_t *index,
+                                      uint32_t *owner_dead);
+NTSYNC_API int32_t ntsync_disarm(uint32_t token);
+
+/* Current pulse counter of an event object (0 for sem/mutex). Diagnostic
+ * only: pulse deliveries live on waiter nodes, not in observable state. */
+NTSYNC_API int32_t ntsync_obj_seq(uint32_t handle, uint64_t *out_seq);
 
 /* Diagnostics. Fills *out with a NUL-terminated human-readable line of
  * per-process counters (waits, fast-path hits, lock acquisitions, wake

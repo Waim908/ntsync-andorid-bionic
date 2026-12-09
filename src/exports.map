@@ -28,6 +28,15 @@
     ntsync_event_read;
     ntsync_wait_any;
     ntsync_wait_all;
+    ntsync_obj_fd;
+    ntsync_bind_fd;
+    ntsync_unbind_fd;
+    ntsync_try_wait;
+    ntsync_arm;
+    ntsync_armed_probe;
+    ntsync_disarm;
+    ntsync_obj_seq;
+    ntsync_region_nonce;
     ntsync_debug_stats;
   local:
     *;
