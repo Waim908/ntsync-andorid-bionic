@@ -347,3 +347,8 @@ GNU Lesser General Public License v3.0，见 [LICENSE](LICENSE)。LGPL-3.0 通�
 `include/ntsync_user.h` 的结构体布局与内核的
 GPL-2.0-with-syscall-exception uapi 头文件 `<linux/ntsync.h>` 相同；注意上游那个
 头文件的许可不同。
+
+## 参考
+
+- [linux-7.3.8](https://www.kernel.org/)
+- [joshuatam/ntsync-android](https://github.com/joshuatam/ntsync-android.git)
