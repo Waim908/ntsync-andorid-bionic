@@ -71,6 +71,10 @@ void ntsync_slot_publish(ntsync_region *r, uint32_t handle, uint32_t type, uint6
     slot->obj_type = type;
     slot->pid = (uint32_t)getpid();
     slot->holders_idx = NIL;
+    /* The creator's reference. Every ntsync_retain()/ntsync_dup() adds one
+     * and every ntsync_close()/ntsync_release() drops one; the slot is
+     * freed when this reaches zero. */
+    slot->refcount = 1;
     st32(&slot->state, SLOT_USED);
 }
 
@@ -287,6 +291,7 @@ uint32_t ntsync_holder_alloc(ntsync_region *r)
 
     ntsync_holders *hs = ntsync_holders_at(r, index);
     memset(hs->pid, 0, sizeof(hs->pid));
+    memset(hs->count, 0, sizeof(hs->count));
     hs->len = 0;
     hs->in_use = 1;
     hs->next_free = NIL;
@@ -299,6 +304,13 @@ void ntsync_holder_free(ntsync_region *r, uint32_t index)
     ntsync_holders *hs = ntsync_holders_at(r, index);
 
     hs->len = 0;
+    /* Clear the per-pid hold counts too. holder_alloc() memsets them, so
+     * this is not the only thing standing between a freed entry and a stale
+     * count - but repair paths hand entries back through here without going
+     * through alloc, and a leftover count would be read as "this pid still
+     * holds N references" by the next object that lands on the entry. */
+    memset(hs->pid, 0, sizeof(hs->pid));
+    memset(hs->count, 0, sizeof(hs->count));
     hs->in_use = 0;
     hs->next_free = h->holder_free_head;
     h->holder_free_head = index;

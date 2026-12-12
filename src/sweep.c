@@ -46,6 +46,7 @@ typedef struct dead_cand {
     uint32_t pid;
     uint32_t generation;
     uint32_t holders_idx;
+    uint32_t refcount;
     ntsync_holders holders;
 } dead_cand;
 
@@ -99,7 +100,13 @@ static bool pid_cache_alive(pid_cache *c, uint32_t pid)
 
 /* Whether a candidate's owner is still alive: creator or any holder. A
  * relayed object outlives its creator by design, so a dead creator alone is
- * not enough to reap it. */
+ * not enough to reap it.
+ *
+ * A slot whose last close happened while its creator was already dead stays
+ * allocated until the next sweep reaps it, because close() cannot prove the
+ * creator dead without a kill(2) under the region lock. That delay is the
+ * whole reason this function exists; a caller that needs the memory back
+ * sooner calls ntsync_sweep_dead() itself. */
 static bool cand_alive(const dead_cand *c, pid_cache *cache)
 {
     if (pid_cache_alive(cache, c->pid)) {
@@ -161,6 +168,7 @@ static bool sweep_next_chunk(ntsync_region *r, sweep_scan *s, dead_cand *out, ui
                 out[n].pid = node->pid;
                 out[n].generation = 0;
                 out[n].holders_idx = NIL;
+                out[n].refcount = 0;
                 out[n].holders.len = 0;
                 n++;
             }
@@ -173,6 +181,7 @@ static bool sweep_next_chunk(ntsync_region *r, sweep_scan *s, dead_cand *out, ui
                 out[n].pid = slot->pid;
                 out[n].generation = slot->generation;
                 out[n].holders_idx = slot->holders_idx;
+                out[n].refcount = slot->refcount;
                 if (slot->holders_idx != NIL) {
                     out[n].holders = *ntsync_holders_at(r, slot->holders_idx);
                 } else {
@@ -232,11 +241,13 @@ static uint32_t reap_dead_locked(ntsync_region *r, const dead_cand *cands, const
             }
             if (slot->state == SLOT_USED && slot->pid == c->pid &&
                 slot->generation == c->generation && same_holders &&
+                slot->refcount == c->refcount &&
                 (c->holders.len & HOLDER_OVERFLOW) == 0) {
                 uint32_t h_idx = slot->holders_idx;
                 st32(&slot->state, SLOT_FREE);
                 slot->generation = slot->generation + 1;
                 slot->holders_idx = NIL;
+                slot->refcount = 0;
                 if (h_idx != NIL) {
                     ntsync_holder_free(r, h_idx);
                 }

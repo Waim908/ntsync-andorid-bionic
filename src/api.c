@@ -130,6 +130,26 @@ int32_t ntsync_create_event(uint32_t *out_handle, const struct ntsync_event_args
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Holder bookkeeping                                                  */
+/* ------------------------------------------------------------------ */
+
+/* Forward declarations: the lifecycle calls below are the public entry
+ * points and sit above the helpers, as the rest of this file is ordered
+ * by exported API. */
+static void holder_add_locked(ntsync_region *r, ntsync_slot *slot, uint32_t pid);
+static void holder_remove_locked(ntsync_region *r, ntsync_slot *slot, uint32_t pid);
+static void free_slot_locked(ntsync_region *r, ntsync_slot *slot, uint32_t index);
+
+/*
+ * Drop the caller's hold on an object. The object dies only when its last
+ * reference goes away, exactly like close() on the kernel driver's fd: one
+ * process closing its handle must not destroy an object another process is
+ * still waiting on or signalling.
+ *
+ * `handle` arrives from ntsync_create_*, ntsync_dup or ntsync_retain; each
+ * of those added exactly one reference, so each needs exactly one close.
+ */
 int32_t ntsync_close(uint32_t handle)
 {
     if ((handle & INDEX_MASK) == 0) {
@@ -148,47 +168,84 @@ int32_t ntsync_close(uint32_t handle)
         ntsync_lock_release(r);
         return -EINVAL;
     }
-    uint32_t h_idx = slot->holders_idx;
-    slot->holders_idx = NIL;
-    /* Free first (release store, pairs with slot_publish), then wake
-     * waiters so they re-validate and fail with -EINVAL. The kernel keeps
-     * an object alive through its fds, so it has no equivalent: a closed
-     * object here is gone for everyone. */
-    st32(&slot->state, SLOT_FREE);
-    slot->generation = slot->generation + 1;
-    if (h_idx != NIL) {
-        ntsync_holder_free(r, h_idx);
+    holder_remove_locked(r, slot, (uint32_t)getpid());
+    if (slot->refcount == 0) {
+        free_slot_locked(r, slot, handle & INDEX_MASK);
     }
-    /* Doorbell first: poll consumers re-validate by handle and must see
-     * this object disappearing, not just a node wake for registered
-     * waiters. */
-    ntsync_doorbell(r, handle & INDEX_MASK);
-    ntsync_wake_object(r, handle & INDEX_MASK);
+    /* A non-zero count here with a dead creator is deliberately left to the
+     * sweep: proving liveness is a kill(2), and probing it while holding the
+     * region lock would stall every other process's ntsync call for the
+     * length of a syscall. Reclaiming that case is what ntsync_sweep_dead
+     * exists for, and a slot that waits a sweep before being reused costs
+     * nothing but a delayed free. */
     ntsync_lock_release(r);
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* Holder bookkeeping                                                  */
-/* ------------------------------------------------------------------ */
+/*
+ * Add one reference to an object this process already holds, the way dup()
+ * adds a reference to an fd. Needed because NT lets one process open or
+ * duplicate a second handle to an object it already has: without this,
+ * closing either handle would drop the only reference the process had.
+ */
+int32_t ntsync_dup(uint32_t handle, uint32_t *out_handle)
+{
+    if (out_handle == NULL) {
+        return -EFAULT;
+    }
+    if ((handle & INDEX_MASK) == 0) {
+        return -EINVAL;
+    }
+    ntsync_region *r = ntsync_region_get();
+    if (r == NULL) {
+        return -EINVAL;
+    }
+    int err = ntsync_lock_acquire(r);
+    if (err != 0) {
+        return -err;
+    }
+    ntsync_slot *slot = ntsync_slot_by_handle(r, handle);
+    if (slot == NULL) {
+        ntsync_lock_release(r);
+        return -EINVAL;
+    }
+    holder_add_locked(r, slot, (uint32_t)getpid());
+    ntsync_lock_release(r);
+    *out_handle = handle;
+    return 0;
+}
 
 /*
- * Record that the calling process holds `handle`.
+ * Record one more hold by `pid` on `slot`.
  *
  * A handle can outlive the process that created it: wineserver relays
  * objects to other processes, and userspace has no fd-close hook, so without
  * this the sweep reaps a relayed object as soon as its creator exits. Call it
- * when a handle arrives from elsewhere; close removes the entry again.
- * Idempotent per process. Caller holds the region lock.
+ * when a handle arrives from elsewhere and once more for every additional
+ * copy this process keeps.
+ *
+ * The entry counts holds per process rather than just naming the process:
+ * NT lets one process hold several handles to one object, and each NtClose
+ * has to drop exactly one of them. `slot->refcount` is the region-wide total
+ * and is what decides when the slot is freed. Caller holds the region lock.
  */
 static void holder_add_locked(ntsync_region *r, ntsync_slot *slot, uint32_t pid)
 {
+    /* The creator's holds live in refcount alone: its liveness is already
+     * tracked by slot->pid, so a holder entry would be redundant. */
+    if (pid == slot->pid) {
+        slot->refcount++;
+        return;
+    }
+
     if (slot->holders_idx == NIL) {
         uint32_t idx = ntsync_holder_alloc(r);
         if (idx == NIL) {
-            /* No holder entry available. Leave holders_idx as NIL: the
-             * object then depends on its creator alone, which is the same
-             * behavior as before retain existed. */
+            /* No holder entry available. Count the hold anyway: the object
+             * then stays alive on its creator's liveness, which is what the
+             * pre-retain behavior did, and it can never be freed under a
+             * user we failed to record. */
+            slot->refcount++;
             return;
         }
         slot->holders_idx = idx;
@@ -199,21 +256,33 @@ static void holder_add_locked(ntsync_region *r, ntsync_slot *slot, uint32_t pid)
 
     for (uint32_t i = 0; i < len && i < MAX_HOLDERS; i++) {
         if (hs->pid[i] == pid) {
-            return; /* already recorded */
+            hs->count[i]++;
+            slot->refcount++;
+            return;
         }
     }
     if (len >= MAX_HOLDERS) {
         /* Out of room: keep the object alive forever rather than risk
          * freeing it while an untracked holder still uses it. */
         hs->len |= HOLDER_OVERFLOW;
+        slot->refcount++;
         return;
     }
     hs->pid[len] = pid;
+    hs->count[len] = 1;
     hs->len = (len + 1) | (hs->len & HOLDER_OVERFLOW);
+    slot->refcount++;
 }
 
+/* Drop one hold by `pid` and one region-wide reference with it. */
 static void holder_remove_locked(ntsync_region *r, ntsync_slot *slot, uint32_t pid)
 {
+    if (pid == slot->pid) {
+        if (slot->refcount > 0) {
+            slot->refcount--;
+        }
+        return;
+    }
     if (slot->holders_idx == NIL) {
         return;
     }
@@ -222,15 +291,57 @@ static void holder_remove_locked(ntsync_region *r, ntsync_slot *slot, uint32_t p
 
     for (uint32_t i = 0; i < len && i < MAX_HOLDERS; i++) {
         if (hs->pid[i] == pid) {
+            if (hs->count[i] > 1) {
+                hs->count[i]--;
+                if (slot->refcount > 0) {
+                    slot->refcount--;
+                }
+                return;
+            }
             uint32_t last = (len < MAX_HOLDERS ? len : MAX_HOLDERS) - 1;
             hs->pid[i] = hs->pid[last];
+            hs->count[i] = hs->count[last];
             hs->pid[last] = 0;
+            hs->count[last] = 0;
             hs->len = (last) | (hs->len & HOLDER_OVERFLOW);
+            if (slot->refcount > 0) {
+                slot->refcount--;
+            }
             return;
         }
     }
 }
 
+/*
+ * Free a slot whose reference count reached zero. This is the only place an
+ * object disappears while processes may still be inside the library, so it
+ * announces the edge on the doorbell (poll consumers re-validate by handle)
+ * and wakes waiters so they fail with -EINVAL instead of sleeping on an
+ * object that no longer exists. Caller holds the region lock.
+ */
+static void free_slot_locked(ntsync_region *r, ntsync_slot *slot, uint32_t index)
+{
+    uint32_t h_idx = slot->holders_idx;
+
+    slot->holders_idx = NIL;
+    slot->refcount = 0;
+    st32(&slot->state, SLOT_FREE);
+    slot->generation = slot->generation + 1;
+    if (h_idx != NIL) {
+        ntsync_holder_free(r, h_idx);
+    }
+    ntsync_doorbell(r, index);
+    ntsync_wake_object(r, index);
+}
+
+
+/*
+ * Take one hold on `handle` for the calling process.
+ *
+ * Call this when a handle arrives from another process (wineserver relays
+ * objects) and once per additional copy this process keeps. Each call adds
+ * one reference and needs one matching ntsync_release or ntsync_close.
+ */
 int32_t ntsync_retain(uint32_t handle)
 {
     if ((handle & INDEX_MASK) == 0) {
@@ -254,6 +365,11 @@ int32_t ntsync_retain(uint32_t handle)
     return 0;
 }
 
+/*
+ * Drop one hold without destroying the object, even if it was the last one.
+ * Used by a side that only stops tracking an object its creator still owns;
+ * ntsync_close is the emptying counterpart.
+ */
 int32_t ntsync_release(uint32_t handle)
 {
     if ((handle & INDEX_MASK) == 0) {
@@ -273,6 +389,10 @@ int32_t ntsync_release(uint32_t handle)
         return -EINVAL;
     }
     holder_remove_locked(r, slot, (uint32_t)getpid());
+    /* The slot is left alone even at zero references: the caller asked to
+     * drop its own hold, not to destroy what the creator may still own. An
+     * object nobody holds any more is reclaimed by the sweep once its
+     * creator is gone. */
     ntsync_lock_release(r);
     return 0;
 }

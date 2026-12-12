@@ -113,15 +113,29 @@ NTSYNC_API int32_t ntsync_create_sem(uint32_t *out_handle, const struct ntsync_s
 NTSYNC_API int32_t ntsync_create_mutex(uint32_t *out_handle, const struct ntsync_mutex_args *args);
 NTSYNC_API int32_t ntsync_create_event(uint32_t *out_handle, const struct ntsync_event_args *args);
 
-/* Destroy an object. Returns -EINVAL for a bad handle. */
+/* Drop one reference to an object. The object is destroyed only when its
+ * last reference goes away, exactly like close() on the kernel driver's fd:
+ * one process closing a handle must not destroy an object another process is
+ * still waiting on. Returns -EINVAL for a bad handle. */
 NTSYNC_API int32_t ntsync_close(uint32_t handle);
+
+/* Add one reference to an object this process already holds, like dup() on
+ * an fd: needed when a process opens or duplicates a second handle to an
+ * object it already has. The handle value is unchanged and is written back
+ * to *out_handle (copies share the slot; each needs its own close). */
+NTSYNC_API int32_t ntsync_dup(uint32_t handle, uint32_t *out_handle);
 
 /* Object lifetime. A handle relayed to another process (wineserver does this)
  * keeps its object alive after the creator exits only if the receiver
  * registers with ntsync_retain: userspace has no fd-close hook, so the sweep
- * otherwise reaps the object as soon as the creator is gone. Idempotent per
- * process. ntsync_release drops the entry without closing; ntsync_close does
- * it implicitly. Both return 0 or a negative errno. */
+ * otherwise reaps the object as soon as the creator is gone.
+ *
+ * Both calls count per process, not per object: one process may hold several
+ * handles to one object, and each retain/dup adds a reference while each
+ * release/close drops exactly one. ntsync_release drops a reference without
+ * destroying the object (for a side that only stops tracking it), while
+ * ntsync_close also frees the slot when it was the last one. Both return 0
+ * or a negative errno. */
 NTSYNC_API int32_t ntsync_retain(uint32_t handle);
 NTSYNC_API int32_t ntsync_release(uint32_t handle);
 

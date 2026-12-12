@@ -10,7 +10,7 @@
  *   [ header    : 4096 B, one page ]
  *   [ slots     : SLOT_COUNT * 64 B, each slot one cache line ]
  *   [ nodes     : NODE_COUNT * 48 B, waiter nodes + futex words ]
- *   [ holders   : HOLDER_COUNT * 40 B, cross-process holder sets ]
+ *   [ holders   : HOLDER_COUNT * 76 B, cross-process holder sets ]
  *
  * The region is file backed and mapped MAP_SHARED by every process that
  * opens the same path. Nothing in it is ever truncated or zeroed in place:
@@ -40,10 +40,12 @@
 /* "ntsyc_c" - distinct from the Rust implementation's magic so the two
  * libraries can never mistake each other's region for their own. */
 #define NTSYNC_MAGIC 0x6E7473796E635F63ULL
-/* v2: region nonce (split-brain guard) + per-object doorbell fds. A v1 file
- * is never read by this build: the version is part of the filename and is
- * rechecked in the header. */
-#define NTSYNC_VERSION 2u
+/* v2: region nonce (split-brain guard) + per-object doorbell fds.
+ * v3: per-object reference count and per-process hold counts, so close()
+ *     drops one hold instead of destroying the object for every process.
+ * An older file is never read by this build: the version is part of the
+ * filename and is rechecked in the header. */
+#define NTSYNC_VERSION 3u
 
 #define SLOT_COUNT 16384u
 /* v2 doubles the node pool: wineserver-side armed waits (ntsync_arm) hold
@@ -95,6 +97,13 @@
  *   event: hi32 = manual, lo32 = signaled
  *
  * `d` is the event pulse sequence (see wait.c).
+ *
+ * `refcount` is the number of live references to the object in the whole
+ * region - the creator's plus one per ntsync_retain()/ntsync_dup() that has
+ * not been released. Closing the last one frees the slot, exactly like the
+ * kernel driver frees an object when its last fd goes away. Only the region
+ * lock holders mutate it (create, dup, retain, release, close, sweep), so
+ * the signal and wait fast paths never touch this line for it.
  */
 typedef struct ntsync_slot {
     uint64_t w0;          /* packed object state, accessed with __atomic */
@@ -105,7 +114,8 @@ typedef struct ntsync_slot {
     uint32_t pid;         /* creator pid, for sweep_dead */
     uint32_t holders_idx; /* index into the holder table, or NIL */
     uint64_t d;           /* event pulse sequence */
-    uint32_t reserved[6];
+    uint32_t refcount;    /* live references across all processes */
+    uint32_t reserved[5];
 } __attribute__((aligned(64))) ntsync_slot;
 
 /*
@@ -134,10 +144,17 @@ typedef struct ntsync_node {
 } ntsync_node;
 
 /*
- * Processes holding an object besides its creator. Allocated lazily: an
- * object used only by the process that created it never needs one, which
- * is what keeps the slot at one cache line instead of growing it by the
- * 32 bytes an inline pid array would cost.
+ * Processes holding an object besides its creator, and how many holds each
+ * one has. Allocated lazily: an object used only by the process that
+ * created it never needs one, which is what keeps the slot at one cache
+ * line instead of growing it by the 32 bytes an inline array would cost.
+ *
+ * The count matters because NT lets one process hold several handles (or
+ * several duplicated copies of one handle) to the same object: each of
+ * them arrives here through ntsync_retain()/ntsync_dup() and each NtClose
+ * must drop exactly one. A set of pids alone cannot express that - the
+ * first release would erase a record that other live handles still depend
+ * on - which is why this is a small array of (pid, count) pairs.
  *
  * wineserver relays handles to other processes, and userspace has no
  * fd-close hook, so the only way to know a holder is gone is to remember
@@ -154,6 +171,9 @@ typedef struct ntsync_holders {
     uint32_t pid[MAX_HOLDERS];
     uint32_t in_use;    /* 1 while this entry belongs to a slot */
     uint32_t next_free; /* free-list link, NIL terminated */
+    /* Hold count per pid, parallel to pid[]. Kept last so the fields the
+     * sweep compares bytewise stay first. */
+    uint32_t count[MAX_HOLDERS];
 } ntsync_holders;
 
 /*

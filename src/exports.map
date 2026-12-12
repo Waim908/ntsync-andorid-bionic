@@ -15,6 +15,7 @@
     ntsync_create_mutex;
     ntsync_create_event;
     ntsync_close;
+    ntsync_dup;
     ntsync_retain;
     ntsync_release;
     ntsync_sem_release;

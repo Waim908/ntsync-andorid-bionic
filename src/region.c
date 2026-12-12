@@ -197,6 +197,7 @@ static void init_header(ntsync_region *r)
     slot0->pid = 0;
     slot0->holders_idx = NIL;
     slot0->d = 0;
+    slot0->refcount = 0; /* reserved slot: never allocated, never closed */
 }
 
 static bool header_matches(ntsync_region *r)
