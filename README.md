@@ -231,11 +231,27 @@ handle 就是普通整数，进程间怎么传都行（共享内存、环境变�
 
 ### 区域布局版本
 
-共享内存文件名带 `.vN` 布局版本后缀（`ntsync_userspace.v2.shm`），布局不同的构建
+共享内存文件名带 `.vN` 布局版本后缀（`ntsync_userspace.v3.shm`），布局不同的构建
 永远不会打开同一个区域。残留的过期文件会被 unlink 后重建，绝不原地 truncate 或
 清零——那会让还映射着旧文件的进程 SIGBUS 或读到脏数据（旧映射者保留自己的幽灵
 inode，不受影响）。v2 起区域头带随机 nonce，等待节点带脉冲交付标记，等待节点池
-扩到 16384（武装等待会长期占用节点）。
+扩到 16384（武装等待会长期占用节点）。v3 起每个对象带引用计数、持有点按
+`(pid, count)` 记数，`ntsync_close` 只减自己那一个引用。
+
+### 对象生命周期
+
+与内核的 fd 引用计数一致：
+
+- `ntsync_create_*` 返回的句柄带一个引用。`ntsync_dup` 加一个，`ntsync_close`
+  减一个，归零才释放槽并唤醒等待者（它们看到 `-EINVAL`）。
+- 一个进程可以同时持有同一个对象的多个句柄，每个都要各自 close。持有点按
+  `(pid, count)` 记数而不是只记 pid，就是因为这个：只记 pid 时第一个
+  `close` 会把别的仍活着的句柄所依赖的记录一起抹掉。
+- `ntsync_retain` / `ntsync_release` 是接手中继句柄时用的加/减引用，语义与
+  `dup`/`close` 相同，只是 `release` 即使减到零也不销毁对象（调用方只表示
+  「不再跟踪这个对象」，所有权还在创建者那边）。
+- 创建者进程退出后，创建者那份引用随之消失；对象由仍然活着的持有者保活，
+  最后一个持有者也消失后由 sweep 回收。
 
 ### 语义细节（与内核一致）
 
@@ -327,7 +343,9 @@ adb shell /data/local/tmp/test_stress /data/local/tmp/ntsync-stress.shm all
 
 - 对象由 wineserver 拥有：NT 句柄引用计数就是对象生命周期，最后一个句柄关闭时
   server 析构里调 `ntsync_close(handle)`。客户端 NtClose 只清自己的缓存，不碰
-  共享槽，引用计数问题因此不存在。
+  共享槽，引用计数问题因此不存在。客户端若确实要长期持有一个中继来的句柄，
+  用 `ntsync_retain` 加引用、`ntsync_release` 减引用（两者按进程计数，同一进程
+  多个句柄各记一份）。
 - 客户端拿身份：create/open/get 请求的回包里带 u32 handle（`fsync_shm_idx` 字段）
   和区域 nonce（`NTSYNC_ANDROID_USED_BY_SERVER` 是 server 放在
   `init_first_thread` 回包 `inproc_device` 里的哨兵值，告诉客户端走用户态
