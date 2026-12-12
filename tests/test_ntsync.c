@@ -1015,6 +1015,161 @@ static void test_retain_keeps_relayed_handle_alive(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Reference counting                                                  */
+/* ------------------------------------------------------------------ */
+
+static void test_dup_close_refcount(void)
+{
+    g_test = "dup_close_refcount";
+
+    /* dup adds a reference to this process's hold; the first close must drop
+     * only that one and leave the object usable. Before the reference count
+     * existed the first close freed the slot for everybody and the second
+     * call failed with EINVAL. */
+    uint32_t h = make_event(false, false);
+    uint32_t dup = 0;
+    CHECK_EQ(ntsync_dup(h, &dup), 0);
+    CHECK_EQ(dup, h);
+
+    uint32_t prev = 0;
+    CHECK_EQ(ntsync_event_set(h, &prev), 0);
+    CHECK_EQ(ntsync_close(h), 0);
+
+    /* Still alive: the second reference is outstanding. */
+    struct ntsync_event_args ea;
+    CHECK_EQ(ntsync_event_read(h, &ea), 0);
+    CHECK_EQ(ea.signaled, 1);
+
+    /* Releasing the last reference destroys the object. */
+    CHECK_EQ(ntsync_close(dup), 0);
+    CHECK_EQ(ntsync_event_read(h, &ea), -EINVAL);
+}
+
+static void test_close_does_not_kill_other_process(void)
+{
+    g_test = "close_does_not_kill_other_process";
+
+    /* The creator closing its handle must not destroy an object another
+     * process is holding: it only drops the creator's reference. */
+    int fds[2];
+    CHECK_EQ(pipe(fds), 0);
+
+    uint32_t h = make_event(false, false);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fds[1]);
+        uint32_t relayed = 0;
+        if (read(fds[0], &relayed, sizeof(relayed)) != (ssize_t)sizeof(relayed)) {
+            _exit(1);
+        }
+        close(fds[0]);
+        if (ntsync_retain(relayed) != 0) {
+            _exit(2);
+        }
+        /* Wait for the creator to close its own handle, then keep using it. */
+        uint32_t prev = 0;
+        if (ntsync_event_set(relayed, &prev) != 0) {
+            _exit(3);
+        }
+        usleep(200000);
+        struct ntsync_event_args ea;
+        int ok = ntsync_event_read(relayed, &ea) == 0 && ea.signaled == 1;
+        _exit(ok ? 0 : 4);
+    }
+
+    close(fds[0]);
+    CHECK_EQ(write(fds[1], &h, sizeof(h)), (ssize_t)sizeof(h));
+    close(fds[1]);
+    usleep(50000);
+
+    /* The creator drops its reference while the child still holds one. */
+    CHECK_EQ(ntsync_close(h), 0);
+
+    int status = 0;
+    CHECK_EQ(waitpid(pid, &status, 0), pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* The child is gone, so the sweep can reclaim what it held. */
+    ntsync_sweep_dead();
+}
+
+static void test_retain_is_per_hold(void)
+{
+    g_test = "retain_is_per_hold";
+
+    /* Two retains from the same process are two holds: one release must not
+     * drop both. This is the case that a per-pid set got wrong. */
+    uint32_t h = make_event(false, false);
+    CHECK_EQ(ntsync_retain(h), 0);
+    CHECK_EQ(ntsync_retain(h), 0);
+
+    uint32_t prev = 0;
+    CHECK_EQ(ntsync_event_set(h, &prev), 0);
+
+    CHECK_EQ(ntsync_release(h), 0);
+    struct ntsync_event_args ea;
+    CHECK_EQ(ntsync_event_read(h, &ea), 0);
+
+    CHECK_EQ(ntsync_release(h), 0);
+    /* Creation's own reference is still there. */
+    CHECK_EQ(ntsync_event_read(h, &ea), 0);
+
+    CHECK_EQ(ntsync_close(h), 0);
+    CHECK_EQ(ntsync_event_read(h, &ea), -EINVAL);
+}
+
+static void test_creator_dies_holder_closes(void)
+{
+    g_test = "creator_dies_holder_closes";
+
+    /* The creator dies without closing, then the last holder closes: the
+     * slot cannot be freed by that close (it drops the count to the dead
+     * creator's reference, and proving the creator dead would need a kill(2)
+     * under the region lock), so the sweep has to reclaim it. Without this
+     * path the object leaks for the lifetime of the region. */
+    int fds[2];
+    CHECK_EQ(pipe(fds), 0);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fds[1]);
+        uint32_t h = 0;
+        struct ntsync_event_args a = { .manual = 0, .signaled = 0 };
+        if (ntsync_create_event(&h, &a) != 0) {
+            _exit(1);
+        }
+        if (write(fds[0], &h, sizeof(h)) != (ssize_t)sizeof(h)) {
+            _exit(2);
+        }
+        close(fds[0]);
+        /* Die without closing: the creator's reference goes with us. */
+        _exit(0);
+    }
+
+    close(fds[0]);
+    uint32_t relayed = 0;
+    CHECK_EQ(read(fds[1], &relayed, sizeof(relayed)), (ssize_t)sizeof(relayed));
+    close(fds[1]);
+
+    int status = 0;
+    CHECK_EQ(waitpid(pid, &status, 0), pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Still alive after the creator died, because this process holds it. */
+    CHECK_EQ(ntsync_retain(relayed), 0);
+    uint32_t prev = 0;
+    CHECK_EQ(ntsync_event_set(relayed, &prev), 0);
+
+    /* Dropping the last live hold leaves only the dead creator's reference. */
+    CHECK_EQ(ntsync_close(relayed), 0);
+
+    /* The sweep is what finishes it off. */
+    CHECK(ntsync_sweep_dead() >= 1);
+    struct ntsync_event_args ea;
+    CHECK_EQ(ntsync_event_read(relayed, &ea), -EINVAL);
+}
+
+/* ------------------------------------------------------------------ */
 /* Lock robustness                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -1190,6 +1345,10 @@ int main(int argc, char **argv)
     run("cross_process_multi_object_wait", test_cross_process_multi_object_wait);
     run("sweep_dead_frees_orphans", test_sweep_dead_frees_orphans);
     run("retain_keeps_relayed_handle_alive", test_retain_keeps_relayed_handle_alive);
+    run("dup_close_refcount", test_dup_close_refcount);
+    run("close_does_not_kill_other_process", test_close_does_not_kill_other_process);
+    run("retain_is_per_hold", test_retain_is_per_hold);
+    run("creator_dies_holder_closes", test_creator_dies_holder_closes);
     run("lock_survives_dead_holder", test_lock_survives_dead_holder);
     run("signalized_wait_fast_path", test_signalized_wait_fast_path);
     run("ping_pong_wake_latency", test_ping_pong_wake_latency);
